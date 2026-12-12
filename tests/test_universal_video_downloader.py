@@ -234,23 +234,19 @@ class DownloadTests(unittest.TestCase):
         self.assertIn((1, "skipped"), states)
         self.assertIn((2, "done"), states)
 
-    def test_concurrency_limits_how_many_videos_run_at_once(self):
+    def test_every_chosen_video_starts_at_once(self):
         items = [(f"v{i}", f"T{i}") for i in range(6)]
         modules, _calls, active, _listed = fake_yt_dlp(delay=0.05)
-        self.run_listing(modules, self.listing(*items), range(1, 7), concurrency=3)
-        self.assertEqual(active["max"], 3)
+        report = self.run_listing(modules, self.listing(*items), range(1, 7))
+        self.assertEqual(active["max"], 6)
+        self.assertEqual(report.done, 6)
 
-        modules, _calls, active, _listed = fake_yt_dlp(delay=0.05)
-        self.run_listing(modules, self.listing(*items), range(1, 7), concurrency=1)
-        self.assertEqual(active["max"], 1)
-
-    def test_cancel_stops_the_videos_that_have_not_started(self):
-        modules, calls, _active, _listed = fake_yt_dlp(
-            on_download=lambda url: self.cancel.set() if url.endswith("=a") else None)
-        report = self.run_listing(modules, self.listing(("a", "A"), ("b", "B"), ("c", "C")),
-                                  {1, 2, 3}, concurrency=1)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(report.cancelled, 3)
+    def test_cancel_before_start_starts_nothing(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        self.cancel.set()
+        report = self.run_listing(modules, self.listing(("a", "A"), ("b", "B")), {1, 2})
+        self.assertEqual(calls, [])
+        self.assertEqual(report.cancelled, 2)
         self.assertEqual(report.done, 0)
 
     def test_failed_video_is_reported_and_the_rest_continue(self):

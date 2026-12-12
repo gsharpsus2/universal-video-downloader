@@ -53,7 +53,6 @@ class DownloadOptions:
     audio_format_id: str | None = None      # alternative dub track, single video only
     extra_audio: str | None = None          # None | "mp3" | "flac": also save the audio next to the video
     http_headers: dict[str, str] = field(default_factory=dict)
-    concurrency: int = 1                    # how many videos download at the same time
 
 
 @dataclass(frozen=True)
@@ -433,8 +432,8 @@ def _run_entries(entries: list[Entry], *, folder: Path, numbered: bool, opts: Do
                  cancel: threading.Event, on_update: UpdateCallback,
                  headers: dict[str, str] | None = None,
                  audio_format_id: str | None = None) -> list[_Outcome]:
-    workers = max(1, int(opts.concurrency))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    # Every chosen video starts at once: one worker per video in the queue.
+    with ThreadPoolExecutor(max_workers=max(1, len(entries))) as pool:
         futures = [pool.submit(_download_one, entry, folder=folder, numbered=numbered, opts=opts,
                                cancel=cancel, on_update=on_update, headers=headers,
                                audio_format_id=audio_format_id)

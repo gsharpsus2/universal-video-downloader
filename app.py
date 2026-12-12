@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSpinBox,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -154,6 +154,9 @@ class MainWindow(QMainWindow):
         source.addWidget(self.url, 1)
         source.addWidget(self.check_button)
         root.addLayout(source)
+        self.capture_button = QPushButton("Перехватить поток в браузере…")
+        self.capture_button.clicked.connect(self.open_capture)
+        root.addWidget(self.capture_button, 0, Qt.AlignmentFlag.AlignLeft)
 
         self.kind_label = QLabel()
         self.kind_label.setStyleSheet("color: #555;")
@@ -217,10 +220,6 @@ class MainWindow(QMainWindow):
         self.extra_audio.addItem("Не сохранять", None)
         self.extra_audio.addItem("MP3, 320 kbps", "mp3")
         self.extra_audio.addItem("FLAC, без потерь", "flac")
-        self.parallel = QSpinBox()
-        self.parallel.setRange(1, 6)
-        self.parallel.setValue(3)
-        self.parallel.setToolTip("Сколько видео из списка качать одновременно")
 
         grid.addWidget(QLabel("Качество"), 0, 0)
         grid.addWidget(self.quality, 1, 0)
@@ -230,8 +229,6 @@ class MainWindow(QMainWindow):
         grid.addLayout(audio_row, 1, 2)
         grid.addWidget(QLabel("Дополнительно сохранить аудио"), 2, 0)
         grid.addWidget(self.extra_audio, 3, 0)
-        grid.addWidget(QLabel("Одновременно видео"), 2, 1)
-        grid.addWidget(self.parallel, 3, 1)
         grid.setColumnStretch(2, 1)
         root.addLayout(grid)
 
@@ -240,11 +237,8 @@ class MainWindow(QMainWindow):
         self.folder = QLineEdit(str(Path.home() / "Downloads"))
         self.pick = QPushButton("Выбрать…")
         self.pick.clicked.connect(self.choose_folder)
-        self.capture_button = QPushButton("Перехватить поток в браузере…")
-        self.capture_button.clicked.connect(self.open_capture)
         folder_row.addWidget(self.folder, 1)
         folder_row.addWidget(self.pick)
-        folder_row.addWidget(self.capture_button)
         root.addLayout(folder_row)
 
         self.bar = QProgressBar()
@@ -345,7 +339,6 @@ class MainWindow(QMainWindow):
         self.quality.setEnabled(idle)
         self.container.setEnabled(idle)
         self.extra_audio.setEnabled(idle)
-        self.parallel.setEnabled(idle)
         self.audio.setEnabled(idle and mode == "single")
         self.analyze_button.setEnabled(idle and mode in {"single", "web"})
         self.capture_button.setEnabled(idle)
@@ -488,7 +481,6 @@ class MainWindow(QMainWindow):
             extra_audio=self.extra_audio.currentData(),
             # Captured stream headers belong to one stream; never send them to a list.
             http_headers={} if mode == "list" else dict(self.captured_headers),
-            concurrency=self.parallel.value(),
         )
         self._begin_job(Job(url=url, options=options, listing=listing, selected=selected))
 
