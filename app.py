@@ -3,19 +3,30 @@ from __future__ import annotations
 import re
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSpinBox,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from capture import CaptureDialog
 from downloader import (
-    CancelledDownload, DownloadReport, download_playlist, download_video, is_playlist_only_url,
-    is_web_url, list_audio_tracks, youtube_playlist_id,
+    DownloadOptions, DownloadReport, ItemUpdate, Listing, classify, download_listing,
+    download_video, is_web_url, list_audio_tracks, list_entries, youtube_playlist_id,
 )
+
+STATE_TEXT = {
+    "queued": "Ожидает",
+    "downloading": "Загрузка",
+    "done": "Готово",
+    "skipped": "Уже скачано",
+    "failed": "Ошибка",
+    "cancelled": "Отменено",
+}
 
 
 class AnalyzeWorker(QObject):
@@ -37,46 +48,57 @@ class AnalyzeWorker(QObject):
             self.finished.emit()
 
 
-class DownloadWorker(QObject):
-    progress = Signal(float, str)
-    status = Signal(str)
+class ListWorker(QObject):
     succeeded = Signal(object)
     failed = Signal(str)
-    cancelled = Signal()
     finished = Signal()
 
-    def __init__(self, url: str, folder: Path, stop: threading.Event, *, playlist: bool,
-                 container: str, max_height: int | None, audio_format_id: str | None,
-                 http_headers: dict[str, str]) -> None:
+    def __init__(self, url: str) -> None:
         super().__init__()
-        self.url, self.folder, self.stop = url, folder, stop
-        self.playlist = playlist
-        self.container, self.max_height = container, max_height
-        self.audio_format_id = audio_format_id
-        self.http_headers = http_headers
+        self.url = url
 
     @Slot()
     def run(self) -> None:
         try:
-            if self.playlist:
-                report: DownloadReport = download_playlist(
-                    self.url, self.folder, container=self.container, max_height=self.max_height,
-                    cancel=self.stop, on_progress=self.progress.emit, on_status=self.status.emit,
-                )
-            else:
-                report = download_video(
-                    self.url, self.folder, container=self.container, max_height=self.max_height,
-                    audio_format_id=self.audio_format_id, http_headers=self.http_headers,
-                    cancel=self.stop, on_progress=self.progress.emit, on_status=self.status.emit,
-                )
-            self.succeeded.emit(report)
-        except CancelledDownload:
-            self.cancelled.emit()
+            self.succeeded.emit(list_entries(self.url))
         except Exception as exc:
-            if self.stop.is_set():
-                self.cancelled.emit()
+            self.failed.emit(str(exc))
+        finally:
+            self.finished.emit()
+
+
+@dataclass
+class Job:
+    url: str
+    options: DownloadOptions
+    listing: Listing | None = None
+    selected: frozenset[int] = frozenset()
+
+
+class DownloadWorker(QObject):
+    item_updated = Signal(object)
+    succeeded = Signal(object)
+    failed = Signal(str)
+    finished = Signal()
+
+    def __init__(self, job: Job, stop: threading.Event) -> None:
+        super().__init__()
+        self.job = job
+        self.stop = stop
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            if self.job.listing is None:
+                report: DownloadReport = download_video(
+                    self.job.url, self.job.options, self.stop, self.item_updated.emit)
             else:
-                self.failed.emit(str(exc))
+                report = download_listing(
+                    self.job.listing, self.job.selected, self.job.options, self.stop,
+                    self.item_updated.emit)
+            self.succeeded.emit(report)
+        except Exception as exc:
+            self.failed.emit(str(exc))
         finally:
             self.finished.emit()
 
@@ -85,135 +107,252 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Universal Video Downloader")
-        self.resize(760, 560)
-        self.setMinimumSize(640, 520)
         self.stop = threading.Event()
         self._busy = False
-        self._running_playlist = False
+        self._job_is_list = False
+        self._listing: Listing | None = None
+        self._listing_request = ""
+        self._rows: dict[int, int] = {}
+        self._percent: dict[int, float] = {}
+        self._states: dict[int, str] = {}
         self.thread: QThread | None = None
         self.worker: DownloadWorker | None = None
+        self.list_thread: QThread | None = None
+        self.lister: ListWorker | None = None
         self.analysis_thread: QThread | None = None
         self.analyzer: AnalyzeWorker | None = None
         self.captured_headers: dict[str, str] = {}
         self.capture_page_url = ""
         self._ui()
         self._refresh_controls()
+        self.adjustSize()
+
+    # --- layout -------------------------------------------------------------
 
     def _ui(self) -> None:
-        panel, layout = QWidget(), QVBoxLayout()
-        panel.setLayout(layout)
-        layout.setContentsMargins(24, 22, 24, 22)
+        panel = QWidget()
+        root = QVBoxLayout(panel)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(8)
 
         title = QLabel("Скачать видео")
-        title.setStyleSheet("font-size: 22px; font-weight: 600; margin-bottom: 4px")
-        layout.addWidget(title)
-        notice = QLabel(
-            "Только для видео, которое вам разрешено скачивать. "
-            "DRM и защищённые потоки не поддерживаются."
-        )
+        title.setStyleSheet("font-size: 20px; font-weight: 600;")
+        root.addWidget(title)
+        notice = QLabel("Только для видео, которое вам разрешено скачивать. "
+                        "DRM и защищённые потоки не поддерживаются.")
         notice.setWordWrap(True)
-        notice.setStyleSheet("color: #777; margin-bottom: 6px")
-        layout.addWidget(notice)
+        notice.setStyleSheet("color: #777;")
+        root.addWidget(notice)
 
-        layout.addWidget(QLabel("Ссылка"))
+        source = QHBoxLayout()
         self.url = QLineEdit()
-        self.url.setPlaceholderText("https://www.youtube.com/watch?v=… или плейлист YouTube, "
-                                    "либо https://example.com/master.m3u8")
+        self.url.setPlaceholderText("Ссылка на видео, плейлист или канал YouTube, либо .m3u8 / .mpd")
         self.url.returnPressed.connect(self.start)
         self.url.textChanged.connect(self._on_url_changed)
-        layout.addWidget(self.url)
-        self.playlist_check = QCheckBox("Скачать весь плейлист (каждое видео в отдельный файл)")
+        self.check_button = QPushButton("Показать видео")
+        self.check_button.clicked.connect(self.load_list)
+        source.addWidget(self.url, 1)
+        source.addWidget(self.check_button)
+        root.addLayout(source)
+
+        self.kind_label = QLabel()
+        self.kind_label.setStyleSheet("color: #555;")
+        root.addWidget(self.kind_label)
+        self.playlist_check = QCheckBox("Скачать весь плейлист, в который входит это видео")
         self.playlist_check.setVisible(False)
-        self.playlist_check.toggled.connect(lambda _checked: self._refresh_controls())
-        layout.addWidget(self.playlist_check)
-        layout.addSpacing(8)
+        self.playlist_check.toggled.connect(lambda _checked: self._on_url_changed(self.url.text()))
+        root.addWidget(self.playlist_check)
 
-        layout.addWidget(QLabel("Папка для сохранения"))
-        folders = QHBoxLayout()
-        self.folder = QLineEdit(str(Path.home() / "Downloads"))
-        self.pick = QPushButton("Выбрать…")
-        self.pick.clicked.connect(self.choose_folder)
-        folders.addWidget(self.folder, 1); folders.addWidget(self.pick)
-        layout.addLayout(folders); layout.addSpacing(8)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["", "№", "Название", "Статус", "Прогресс"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(0, 36)
+        self.table.setColumnWidth(1, 48)
+        self.table.setColumnWidth(3, 120)
+        self.table.setColumnWidth(4, 150)
+        self.table.itemChanged.connect(lambda _item: self._recount_selection())
+        self.table.setVisible(False)
+        root.addWidget(self.table, 1)
 
-        options = QHBoxLayout()
-        quality_group = QVBoxLayout(); quality_group.addWidget(QLabel("Качество"))
+        self.list_bar = QWidget()
+        list_row = QHBoxLayout(self.list_bar)
+        list_row.setContentsMargins(0, 0, 0, 0)
+        self.select_all = QPushButton("Выбрать все")
+        self.select_all.clicked.connect(lambda: self._set_all_checked(True))
+        self.select_none = QPushButton("Снять все")
+        self.select_none.clicked.connect(lambda: self._set_all_checked(False))
+        self.selection_label = QLabel()
+        list_row.addWidget(self.select_all)
+        list_row.addWidget(self.select_none)
+        list_row.addStretch(1)
+        list_row.addWidget(self.selection_label)
+        self.list_bar.setVisible(False)
+        root.addWidget(self.list_bar)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(4)
         self.quality = QComboBox()
         self.quality.addItem("Максимальное", None)
         for label, height in (("4K (2160p)", 2160), ("2K (1440p)", 1440),
                               ("Full HD (1080p)", 1080), ("HD (720p)", 720),
                               ("480p", 480), ("360p", 360)):
             self.quality.addItem(label, height)
-        quality_group.addWidget(self.quality)
-        format_group = QVBoxLayout(); format_group.addWidget(QLabel("Формат"))
         self.container = QComboBox()
-        self.container.addItem("MP4", "mp4"); self.container.addItem("MKV", "mkv")
+        self.container.addItem("MP4", "mp4")
+        self.container.addItem("MKV", "mkv")
         self.container.addItem("WebM", "webm")
-        format_group.addWidget(self.container)
-        options.addLayout(quality_group, 1); options.addLayout(format_group, 1)
-        layout.addLayout(options); layout.addSpacing(8)
-
         audio_row = QHBoxLayout()
         self.audio = QComboBox()
         self.audio.addItem("Автоматически (лучшая дорожка)", None)
         self.analyze_button = QPushButton("Найти озвучки")
         self.analyze_button.clicked.connect(self.analyze)
-        audio_row.addWidget(QLabel("Озвучка:"))
         audio_row.addWidget(self.audio, 1)
         audio_row.addWidget(self.analyze_button)
-        layout.addLayout(audio_row)
+        self.extra_audio = QComboBox()
+        self.extra_audio.addItem("Не сохранять", None)
+        self.extra_audio.addItem("MP3, 320 kbps", "mp3")
+        self.extra_audio.addItem("FLAC, без потерь", "flac")
+        self.parallel = QSpinBox()
+        self.parallel.setRange(1, 6)
+        self.parallel.setValue(3)
+        self.parallel.setToolTip("Сколько видео из списка качать одновременно")
+
+        grid.addWidget(QLabel("Качество"), 0, 0)
+        grid.addWidget(self.quality, 1, 0)
+        grid.addWidget(QLabel("Контейнер"), 0, 1)
+        grid.addWidget(self.container, 1, 1)
+        grid.addWidget(QLabel("Озвучка"), 0, 2)
+        grid.addLayout(audio_row, 1, 2)
+        grid.addWidget(QLabel("Дополнительно сохранить аудио"), 2, 0)
+        grid.addWidget(self.extra_audio, 3, 0)
+        grid.addWidget(QLabel("Одновременно видео"), 2, 1)
+        grid.addWidget(self.parallel, 3, 1)
+        grid.setColumnStretch(2, 1)
+        root.addLayout(grid)
+
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(QLabel("Папка"))
+        self.folder = QLineEdit(str(Path.home() / "Downloads"))
+        self.pick = QPushButton("Выбрать…")
+        self.pick.clicked.connect(self.choose_folder)
         self.capture_button = QPushButton("Перехватить поток в браузере…")
         self.capture_button.clicked.connect(self.open_capture)
-        layout.addWidget(self.capture_button)
-        layout.addSpacing(10)
+        folder_row.addWidget(self.folder, 1)
+        folder_row.addWidget(self.pick)
+        folder_row.addWidget(self.capture_button)
+        root.addLayout(folder_row)
 
-        self.bar = QProgressBar(); self.bar.setRange(0, 1000); self.bar.setTextVisible(False)
-        layout.addWidget(self.bar)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        root.addWidget(self.bar)
         statuses = QHBoxLayout()
-        self.status = QLabel("Вставьте ссылку на видео"); self.details = QLabel()
-        statuses.addWidget(self.status, 1); statuses.addWidget(self.details)
-        layout.addLayout(statuses); layout.addStretch()
+        self.status = QLabel("Вставьте ссылку и нажмите «Скачать» или «Показать видео»")
+        self.details = QLabel()
+        statuses.addWidget(self.status, 1)
+        statuses.addWidget(self.details)
+        root.addLayout(statuses)
 
-        buttons = QHBoxLayout(); buttons.addStretch()
-        self.cancel = QPushButton("Отмена"); self.cancel.clicked.connect(self.cancel_download)
-        self.download = QPushButton("Скачать"); self.download.setDefault(True)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.cancel = QPushButton("Отмена")
+        self.cancel.clicked.connect(self.cancel_download)
+        self.download = QPushButton("Скачать")
+        self.download.setDefault(True)
         self.download.clicked.connect(self.start)
-        buttons.addWidget(self.cancel); buttons.addWidget(self.download)
-        layout.addLayout(buttons)
+        buttons.addWidget(self.cancel)
+        buttons.addWidget(self.download)
+        root.addLayout(buttons)
 
-        self.setCentralWidget(panel); self.url.setFocus()
+        self.setCentralWidget(panel)
+        self.setMinimumWidth(760)
+        self.url.setFocus()
 
-    # --- state ------------------------------------------------------------
+    def _fit_window(self) -> None:
+        """Shrink to the content, or grow to fit the video list, so no blank space is left."""
+        self.adjustSize()
+        if self.table.isVisible() and self.height() < 720:
+            self.resize(self.width(), 720)
 
-    def _playlist_mode(self) -> bool:
-        text = self.url.text()
-        if youtube_playlist_id(text) is None:
-            return False
-        return self.playlist_check.isChecked() or is_playlist_only_url(text)
+    # --- mode and state ------------------------------------------------------
+
+    def _mode(self) -> str:
+        """'list' for a playlist or channel (or a video inside one, ticked), 'web' or 'single'."""
+        text = self.url.text().strip()
+        kind = classify(text)
+        if kind in {"channel", "playlist"}:
+            return "list"
+        if kind == "video" and self.playlist_check.isChecked() and youtube_playlist_id(text):
+            return "list"
+        return "web" if kind == "web" else "single"
 
     def _on_url_changed(self, text: str) -> None:
-        has_list = youtube_playlist_id(text) is not None
-        self.playlist_check.setVisible(has_list)
-        if is_playlist_only_url(text):
+        text = text.strip()
+        kind = classify(text) if text else ""
+        has_list = bool(youtube_playlist_id(text)) if text else False
+        self.playlist_check.setVisible(kind in {"video", "playlist"} and has_list)
+        if kind == "playlist":
             self.playlist_check.setChecked(True)
-        elif not has_list:
+        elif not (kind == "video" and has_list):
             self.playlist_check.setChecked(False)
+        self._reset_listing()
         self._refresh_controls()
 
+    def _reset_listing(self) -> None:
+        self._listing = None
+        self._listing_request = ""
+        self.table.setRowCount(0)
+        self._rows = {}
+        self.table.setVisible(False)
+        self.list_bar.setVisible(False)
+        self._fit_window()
+
+    def _update_kind_label(self) -> None:
+        text = self.url.text().strip()
+        kind = classify(text) if text else ""
+        if kind == "channel":
+            label = "Канал YouTube"
+        elif kind == "playlist" or (kind == "video" and self.playlist_check.isChecked()):
+            label = "Плейлист YouTube"
+        elif kind == "video":
+            label = "Видео YouTube"
+        elif kind == "web":
+            label = "Прямая ссылка или поток" if text else ""
+        else:
+            label = ""
+        if self._listing is not None and self._listing_request == text:
+            label += f" · найдено видео: {len(self._listing.entries)}"
+        elif self._mode() == "list" and label:
+            label += " · нажмите «Показать видео», чтобы выбрать, что качать"
+        self.kind_label.setText(label)
+
     def _refresh_controls(self) -> None:
-        idle = not self._busy
-        playlist = self._playlist_mode()
-        forced_playlist = is_playlist_only_url(self.url.text())
+        idle = not self._busy and self.list_thread is None
+        text = self.url.text().strip()
+        mode = self._mode()
         self.url.setEnabled(idle)
-        self.playlist_check.setEnabled(idle and not forced_playlist)
-        self.folder.setEnabled(idle); self.pick.setEnabled(idle)
-        self.quality.setEnabled(idle); self.container.setEnabled(idle)
-        # Audio tracks are picked per video, so they do not apply to a whole playlist.
-        self.audio.setEnabled(idle and not playlist)
-        self.analyze_button.setEnabled(idle and not playlist and self.analysis_thread is None)
+        self.playlist_check.setEnabled(idle and classify(text) == "video")
+        self.check_button.setEnabled(idle and mode == "list")
+        self.table.setEnabled(idle)
+        self.list_bar.setEnabled(idle)
+        self.folder.setEnabled(idle)
+        self.pick.setEnabled(idle)
+        self.quality.setEnabled(idle)
+        self.container.setEnabled(idle)
+        self.extra_audio.setEnabled(idle)
+        self.parallel.setEnabled(idle)
+        self.audio.setEnabled(idle and mode == "single")
+        self.analyze_button.setEnabled(idle and mode in {"single", "web"})
         self.capture_button.setEnabled(idle)
-        self.download.setEnabled(idle)
-        self.cancel.setEnabled(not idle)
+        self.download.setEnabled(idle and bool(text))
+        self.cancel.setEnabled(self._busy)
+        self._update_kind_label()
+        self._recount_selection()
 
     def selected_audio_id(self) -> str | None:
         value = self.audio.currentData()
@@ -221,13 +360,101 @@ class MainWindow(QMainWindow):
 
     def choose_folder(self) -> None:
         value = QFileDialog.getExistingDirectory(self, "Папка для сохранения", self.folder.text())
-        if value: self.folder.setText(value)
+        if value:
+            self.folder.setText(value)
 
-    # --- download ---------------------------------------------------------
+    # --- choosing videos from a list -----------------------------------------
+
+    @Slot()
+    def load_list(self) -> None:
+        if self._busy or self.list_thread is not None:
+            return
+        url = self.url.text().strip()
+        self.status.setText("Получение списка видео…")
+        self._listing_request = url
+        self.list_thread = QThread(self)
+        self.lister = ListWorker(url)
+        self.lister.moveToThread(self.list_thread)
+        self.list_thread.started.connect(self.lister.run)
+        self.lister.succeeded.connect(self.on_listing)
+        self.lister.failed.connect(self.on_listing_error)
+        self.lister.finished.connect(self.list_thread.quit)
+        self.lister.finished.connect(self.lister.deleteLater)
+        self.list_thread.finished.connect(self.list_thread.deleteLater)
+        self.list_thread.finished.connect(self._listing_finished)
+        self._refresh_controls()
+        self.list_thread.start()
+
+    @Slot(object)
+    def on_listing(self, listing: Listing) -> None:
+        if self.url.text().strip() != self._listing_request:
+            return  # the link was changed while the list was loading
+        self._listing = listing
+        self._fill_table(listing)
+        self.status.setText(f"Найдено видео: {len(listing.entries)}. Отметьте нужные и нажмите «Скачать».")
+        self._refresh_controls()
+        self._fit_window()
+
+    @Slot(str)
+    def on_listing_error(self, error: str) -> None:
+        self.status.setText("Не удалось получить список")
+        QMessageBox.critical(self, "Ошибка", error)
+
+    @Slot()
+    def _listing_finished(self) -> None:
+        self.list_thread = None
+        self.lister = None
+        self._refresh_controls()
+
+    def _fill_table(self, listing: Listing) -> None:
+        self.table.setRowCount(len(listing.entries))
+        self._rows = {}
+        for row, entry in enumerate(listing.entries):
+            check = QTableWidgetItem()
+            check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            check.setCheckState(Qt.CheckState.Checked)
+            self.table.setItem(row, 0, check)
+            self.table.setItem(row, 1, QTableWidgetItem(str(entry.number)))
+            self.table.setItem(row, 2, QTableWidgetItem(entry.title))
+            self.table.setItem(row, 3, QTableWidgetItem(""))
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setTextVisible(False)
+            self.table.setCellWidget(row, 4, bar)
+            self._rows[entry.number] = row
+        self.table.setVisible(True)
+        self.list_bar.setVisible(True)
+        self._recount_selection()
+
+    def _set_all_checked(self, value: bool) -> None:
+        state = Qt.CheckState.Checked if value else Qt.CheckState.Unchecked
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None:
+                item.setCheckState(state)
+
+    def _selected_numbers(self) -> set[int]:
+        if self._listing is None:
+            return set()
+        chosen: set[int] = set()
+        for row, entry in enumerate(self._listing.entries):
+            item = self.table.item(row, 0)  # rows are still being filled while the table loads
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                chosen.add(entry.number)
+        return chosen
+
+    def _recount_selection(self) -> None:
+        if self._listing is None:
+            self.selection_label.setText("")
+            return
+        self.selection_label.setText(f"Выбрано: {len(self._selected_numbers())} из {len(self._listing.entries)}")
+
+    # --- download -----------------------------------------------------------
 
     @Slot()
     def start(self) -> None:
-        if self._busy:
+        if self._busy or self.list_thread is not None:
             return
         url = self.url.text().strip()
         if not is_web_url(url):
@@ -240,54 +467,126 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка папки", str(exc))
             return
 
-        playlist = self._playlist_mode()
-        self._running_playlist = playlist
-        self.stop.clear(); self.bar.setValue(0); self.details.clear()
-        self.status.setText("Получение списка видео плейлиста…" if playlist
-                            else "Получение информации о видео…")
-        self._busy = True; self._refresh_controls()
-        self.thread = QThread(self)
-        self.worker = DownloadWorker(
-            url, folder, self.stop, playlist=playlist,
+        mode = self._mode()
+        listing: Listing | None = None
+        selected: frozenset[int] = frozenset()
+        if mode == "list":
+            if self._listing is None or self._listing_request != url:
+                self.load_list()
+                return
+            selected = frozenset(self._selected_numbers())
+            if not selected:
+                QMessageBox.information(self, "Ничего не выбрано", "Отметьте хотя бы одно видео.")
+                return
+            listing = self._listing
+
+        options = DownloadOptions(
+            folder=folder,
             container=str(self.container.currentData()),
             max_height=self.quality.currentData(),
-            audio_format_id=self.selected_audio_id(),
-            # Captured stream headers belong to one stream; never send them to a playlist.
-            http_headers={} if playlist else dict(self.captured_headers),
+            audio_format_id=None if mode == "list" else self.selected_audio_id(),
+            extra_audio=self.extra_audio.currentData(),
+            # Captured stream headers belong to one stream; never send them to a list.
+            http_headers={} if mode == "list" else dict(self.captured_headers),
+            concurrency=self.parallel.value(),
         )
-        self.worker.moveToThread(self.thread); self.thread.started.connect(self.worker.run)
-        self.worker.progress.connect(self.on_progress); self.worker.status.connect(self.status.setText)
-        self.worker.succeeded.connect(self.on_success); self.worker.failed.connect(self.on_error)
-        self.worker.cancelled.connect(self.on_cancelled); self.worker.finished.connect(self.thread.quit)
+        self._begin_job(Job(url=url, options=options, listing=listing, selected=selected))
+
+    def _begin_job(self, job: Job) -> None:
+        self._job_is_list = job.listing is not None
+        numbers = sorted(job.selected) if self._job_is_list else [1]
+        self._percent = {number: 0.0 for number in numbers}
+        self._states = {number: "queued" for number in numbers}
+        for number in numbers:
+            self._set_row(number, "queued", 0.0)
+        self.stop.clear()
+        self.bar.setValue(0)
+        self.details.clear()
+        self.status.setText("Запуск…")
+        self._busy = True
+        self._refresh_controls()
+
+        self.thread = QThread(self)
+        self.worker = DownloadWorker(job, self.stop)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.item_updated.connect(self.on_item_update)
+        self.worker.succeeded.connect(self.on_success)
+        self.worker.failed.connect(self.on_error)
+        self.worker.finished.connect(self.thread.quit)
         self.thread.finished.connect(self._download_thread_finished)
-        self.worker.finished.connect(self.worker.deleteLater); self.thread.finished.connect(self.thread.deleteLater)
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.thread.finished.connect(self.thread.deleteLater)
         self.thread.start()
 
-    @Slot(float, str)
-    def on_progress(self, percent: float, text: str) -> None:
-        self.bar.setValue(round(percent * 10)); self.details.setText(text)
-        # A playlist keeps its "Видео N из M: …" status line; only single videos get this label.
-        if not self._running_playlist:
-            self.status.setText("Загрузка в выбранном качестве…")
+    @Slot(object)
+    def on_item_update(self, update: ItemUpdate) -> None:
+        if update.number not in self._percent:
+            return
+        self._states[update.number] = update.state
+        if update.state in {"done", "skipped", "failed"}:
+            self._percent[update.number] = 100.0
+        elif update.state == "downloading":
+            self._percent[update.number] = update.percent
+        self._set_row(update.number, update.state, update.percent)
+        overall = sum(self._percent.values()) / len(self._percent)
+        self.bar.setValue(round(overall * 10))
+        if self._job_is_list:
+            self._refresh_list_status()
+        else:
+            self.status.setText(STATE_TEXT.get(update.state, update.state))
+            self.details.setText(update.text)
+
+    def _refresh_list_status(self) -> None:
+        total = len(self._states)
+        finished = sum(state in {"done", "skipped", "failed", "cancelled"} for state in self._states.values())
+        active = sum(state == "downloading" for state in self._states.values())
+        self.status.setText(f"Готово {finished} из {total}" + (f", качается: {active}" if active else ""))
+        self.details.setText("")
+
+    def _set_row(self, number: int, state: str, percent: float) -> None:
+        row = self._rows.get(number)
+        if row is None:
+            return
+        text = STATE_TEXT.get(state, state)
+        if state == "downloading":
+            text = f"Загрузка {percent:.0f}%"
+        status_item = self.table.item(row, 3)
+        if status_item is not None:
+            status_item.setText(text)
+        bar = self.table.cellWidget(row, 4)
+        if isinstance(bar, QProgressBar):
+            bar.setValue(round(percent))
 
     @Slot(object)
     def on_success(self, report: DownloadReport) -> None:
-        self.bar.setValue(1000); self.details.setText("Готово")
-        if not report.playlist:
-            self.status.setText(f"Скачано: {report.title}")
-            QMessageBox.information(self, "Готово", "Видео успешно скачано.")
-            return
-        summary = f"Плейлист «{report.title}»: скачано {report.saved} из {report.total}"
-        self.status.setText(summary + (f", ошибок: {len(report.errors)}" if report.errors else ""))
-        message = f"{summary}.\n\nПапка: {report.folder}"
-        if report.errors:
-            shown = report.errors[:15]
-            message += "\n\nНе скачаны:\n" + "\n".join(shown)
-            if len(report.errors) > len(shown):
-                message += f"\n… и ещё {len(report.errors) - len(shown)}"
-            QMessageBox.warning(self, "Плейлист скачан не полностью", message)
+        self.bar.setValue(1000)
+        parts = [f"готово: {report.done}"]
+        if report.skipped:
+            parts.append(f"уже были: {report.skipped}")
+        if report.failed:
+            parts.append(f"ошибок: {len(report.failed)}")
+        if report.cancelled:
+            parts.append(f"не начато или отменено: {report.cancelled}")
+        summary = ", ".join(parts)
+        if report.is_list:
+            self.status.setText(f"«{report.title}»: {summary}")
         else:
-            QMessageBox.information(self, "Готово", message)
+            self.status.setText(f"{report.title}: {summary}")
+        self.details.setText("Готово")
+        if report.cancelled:
+            self.status.setText(self.status.text() + " · нажмите «Скачать», чтобы продолжить")
+            return
+        if report.failed:
+            message = (f"Скачано: {report.done + report.skipped} из {report.total}.\n\n"
+                       f"Папка: {report.folder}\n\nНе скачаны:\n" + "\n".join(report.failed[:15]))
+            if len(report.failed) > 15:
+                message += f"\n… и ещё {len(report.failed) - 15}"
+            QMessageBox.warning(self, "Скачано не всё", message)
+        elif report.is_list:
+            QMessageBox.information(self, "Готово", f"Скачано: {report.done + report.skipped} из {report.total}.\n\nПапка: {report.folder}")
+        else:
+            QMessageBox.information(self, "Готово", "Видео успешно скачано.")
 
     @Slot(str)
     def on_error(self, error: str) -> None:
@@ -300,16 +599,14 @@ class MainWindow(QMainWindow):
                 "Нужна свежая ссылка",
                 "Сервер отклонил временную ссылку. Снова открыть исходную страницу для перехвата?",
             )
-            if answer == QMessageBox.Yes:
+            if answer == QMessageBox.StandardButton.Yes:
                 self.url.setText(self.capture_page_url)
                 QTimer.singleShot(0, self.open_capture)
             return
-        self.bar.setValue(0); self.details.clear(); self.status.setText("Ошибка загрузки")
+        self.bar.setValue(0)
+        self.details.clear()
+        self.status.setText("Ошибка загрузки")
         QMessageBox.critical(self, "Ошибка", error)
-
-    @Slot()
-    def on_cancelled(self) -> None:
-        self.bar.setValue(0); self.details.clear(); self.status.setText("Загрузка отменена")
 
     @Slot()
     def _download_thread_finished(self) -> None:
@@ -319,9 +616,11 @@ class MainWindow(QMainWindow):
         self._refresh_controls()
 
     def cancel_download(self) -> None:
-        self.stop.set(); self.status.setText("Отмена загрузки…"); self.cancel.setEnabled(False)
+        self.stop.set()
+        self.status.setText("Отмена… уже скачанное сохранится, продолжить можно повторным «Скачать».")
+        self.cancel.setEnabled(False)
 
-    # --- audio tracks -----------------------------------------------------
+    # --- audio tracks -------------------------------------------------------
 
     @Slot()
     def analyze(self) -> None:
@@ -369,7 +668,7 @@ class MainWindow(QMainWindow):
         self.analysis_thread = None
         self._refresh_controls()
 
-    # --- browser capture --------------------------------------------------
+    # --- browser capture ----------------------------------------------------
 
     @Slot()
     def open_capture(self) -> None:
@@ -388,7 +687,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.start)
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        self.stop.set(); event.accept()
+        self.stop.set()
+        event.accept()
 
 
 if __name__ == "__main__":
