@@ -10,18 +10,26 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from downloader import (  # noqa: E402
-    DownloadOptions, Entry, Listing, audio_tracks, classify, download_listing, download_video,
-    format_selector, human_size, is_playlist_only_url, is_web_url, is_youtube_channel,
-    is_youtube_url, list_entries, safe_name, youtube_channel_videos_url, youtube_playlist_id,
-    youtube_video_id,
+    DownloadOptions, DownloadQueue, Entry, Listing, audio_tracks, classify, download_listing,
+    download_video, format_selector, human_size, is_playlist_only_url, is_web_url,
+    is_youtube_channel, is_youtube_url, list_entries, move_items, move_to_position, safe_name,
+    youtube_channel_videos_url, youtube_playlist_id, youtube_video_id,
 )
 
 
-def fake_yt_dlp(listing_info=None, failing=(), on_download=None, delay=0.0):
-    """Stand-in for yt_dlp.YoutubeDL. Records downloads and how many run at once."""
+from downloader import _is_temporary  # noqa: E402
+
+
+def fake_yt_dlp(listing_info=None, failing=(), on_download=None, delay=0.0, fail_format=None,
+                transient=None):
+    """Stand-in for yt_dlp.YoutubeDL. Records downloads and how many run at once.
+
+    `transient` maps a URL to how many times it fails with a server 403 before it works.
+    """
     calls, listed = [], []
     active = {"now": 0, "max": 0}
     lock = threading.Lock()
+    flaky = dict(transient or {})
 
     class FakeYoutubeDL:
         def __init__(self, options):
@@ -45,6 +53,11 @@ def fake_yt_dlp(listing_info=None, failing=(), on_download=None, delay=0.0):
                 if on_download:
                     on_download(url)
                 time.sleep(delay)
+                if fail_format and self.options["format"] == fail_format:
+                    raise RuntimeError("Requested format is not available")
+                if flaky.get(url, 0) > 0:
+                    flaky[url] -= 1
+                    raise RuntimeError("ERROR: unable to download video data: HTTP Error 403: Forbidden")
                 if url in failing:
                     raise RuntimeError("video unavailable")
                 for hook in self.options["progress_hooks"]:
@@ -152,6 +165,36 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(safe_name(" . "), "Список")
 
 
+class QueueTests(unittest.TestCase):
+    def test_move_to_top_keeps_the_order_of_the_moved_items(self):
+        self.assertEqual(move_items([1, 2, 3, 4, 5], {3, 5}, "top"), [3, 5, 1, 2, 4])
+
+    def test_move_up_steps_past_one_item_and_stops_at_the_top(self):
+        self.assertEqual(move_items([1, 2, 3, 4], {2, 3}, "up"), [2, 3, 1, 4])
+        self.assertEqual(move_items([1, 2, 3], {1}, "up"), [1, 2, 3])
+
+    def test_move_down_steps_past_one_item_and_stops_at_the_bottom(self):
+        self.assertEqual(move_items([1, 2, 3, 4], {2, 3}, "down"), [1, 4, 2, 3])
+        self.assertEqual(move_items([1, 2, 3], {3}, "down"), [1, 2, 3])
+
+    def test_drop_puts_picked_items_in_front_of_the_given_position(self):
+        self.assertEqual(move_to_position([1, 2, 3, 4, 5], {2, 4}, 0), [2, 4, 1, 3, 5])
+        self.assertEqual(move_to_position([1, 2, 3, 4, 5], {2, 4}, 3), [1, 3, 2, 4, 5])
+        self.assertEqual(move_to_position([1, 2, 3, 4, 5], {2, 4}, 5), [1, 3, 5, 2, 4])
+        self.assertEqual(move_to_position([1, 2, 3, 4, 5], {5}, 4), [1, 2, 3, 4, 5])
+
+    def test_reorder_puts_listed_entries_first_and_keeps_the_rest_in_order(self):
+        queue = DownloadQueue(entries(("a", "A"), ("b", "B"), ("c", "C"), ("d", "D")))
+        queue.reorder([4, 2])
+        self.assertEqual([e.number for e in queue.snapshot()], [4, 2, 1, 3])
+
+    def test_pop_returns_entries_in_queue_order_then_none(self):
+        queue = DownloadQueue(entries(("a", "A"), ("b", "B")))
+        self.assertEqual(queue.pop().number, 1)
+        self.assertEqual(queue.pop().number, 2)
+        self.assertIsNone(queue.pop())
+
+
 class ListingTests(unittest.TestCase):
     def test_list_entries_keeps_positions_and_skips_unavailable(self):
         info = {"title": "Mix", "entries": [
@@ -184,6 +227,19 @@ class ListingTests(unittest.TestCase):
                 list_entries("https://www.youtube.com/playlist?list=PL1")
 
 
+class RetryTests(unittest.TestCase):
+    def test_server_and_network_errors_are_temporary(self):
+        for message in ("HTTP Error 403: Forbidden", "HTTP Error 429: Too Many Requests",
+                        "HTTP Error 503: Service Unavailable", "Connection reset by peer",
+                        "The read operation timed out"):
+            self.assertTrue(_is_temporary(message), message)
+
+    def test_unavailable_private_and_format_errors_are_not(self):
+        for message in ("Video unavailable", "Private video. Sign in if you've been granted access",
+                        "Requested format is not available", "This video is age-restricted"):
+            self.assertFalse(_is_temporary(message), message)
+
+
 class DownloadTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -202,8 +258,9 @@ class DownloadTests(unittest.TestCase):
 
     def run_listing(self, modules, listing, selected, **option_overrides):
         options = DownloadOptions(folder=self.folder, **option_overrides)
+        queue = DownloadQueue(e for e in listing.entries if e.number in set(selected))
         with mock.patch.dict(sys.modules, modules):
-            return download_listing(listing, set(selected), options, self.cancel, self.record)
+            return download_listing(listing, queue, options, self.cancel, self.record)
 
     def test_only_chosen_videos_are_downloaded_and_numbered_by_position(self):
         modules, calls, _active, _listed = fake_yt_dlp()
@@ -234,12 +291,25 @@ class DownloadTests(unittest.TestCase):
         self.assertIn((1, "skipped"), states)
         self.assertIn((2, "done"), states)
 
-    def test_every_chosen_video_starts_at_once(self):
+    def test_videos_download_one_after_another(self):
         items = [(f"v{i}", f"T{i}") for i in range(6)]
-        modules, _calls, active, _listed = fake_yt_dlp(delay=0.05)
+        modules, _calls, active, _listed = fake_yt_dlp(delay=0.01)
         report = self.run_listing(modules, self.listing(*items), range(1, 7))
-        self.assertEqual(active["max"], 6)
+        self.assertEqual(active["max"], 1)
         self.assertEqual(report.done, 6)
+
+    def test_moving_a_waiting_video_to_the_top_makes_it_start_next(self):
+        listing = self.listing(("a", "A"), ("b", "B"), ("c", "C"))
+        queue = DownloadQueue(listing.entries)
+
+        def move_c_to_front_when_a_starts(url):
+            if url.endswith("=a"):
+                queue.reorder([3, 1, 2])
+
+        modules, calls, _active, _listed = fake_yt_dlp(on_download=move_c_to_front_when_a_starts)
+        with mock.patch.dict(sys.modules, modules):
+            download_listing(listing, queue, DownloadOptions(folder=self.folder), self.cancel, self.record)
+        self.assertEqual([url.rsplit("=", 1)[1] for url, _ in calls], ["a", "c", "b"])
 
     def test_cancel_before_start_starts_nothing(self):
         modules, calls, _active, _listed = fake_yt_dlp()
@@ -306,6 +376,57 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(calls[0][1]["postprocessors"],
                          [{"key": "FFmpegExtractAudio", "preferredcodec": "flac"}])
 
+    def test_source_audio_is_saved_as_is_in_a_second_pass(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        with mock.patch.dict(sys.modules, modules):
+            report = download_video("https://www.youtube.com/watch?v=a",
+                                    DownloadOptions(folder=self.folder, extra_audio="source-m4a"),
+                                    self.cancel, self.record)
+        self.assertEqual(report.done, 1)
+        self.assertEqual(len(calls), 2)
+        video_options, audio_options = calls[0][1], calls[1][1]
+        self.assertNotIn("keepvideo", video_options)
+        self.assertNotIn("postprocessors", video_options)
+        self.assertEqual(audio_options["format"], "bestaudio[ext=m4a]")
+        self.assertTrue(audio_options["outtmpl"].endswith("[%(id)s].audio.%(ext)s"))
+        self.assertNotIn("postprocessors", audio_options)
+        self.assertNotIn("keepvideo", audio_options)
+        self.assertEqual(self.updates[-1].state, "done")
+
+    def test_source_webm_audio_only_is_fetched_when_the_video_is_already_saved(self):
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].mp4").write_bytes(b"video")
+        modules, calls, _active, _listed = fake_yt_dlp()
+        self.run_listing(modules, self.listing(("a", "First")), {1}, extra_audio="source-webm")
+        self.assertEqual([options["format"] for _, options in calls], ["bestaudio[ext=webm]"])
+
+    def test_video_and_source_audio_already_saved_is_skipped(self):
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].mp4").write_bytes(b"video")
+        (folder / "001 - First [a].audio.m4a").write_bytes(b"audio")
+        modules, calls, _active, _listed = fake_yt_dlp()
+        report = self.run_listing(modules, self.listing(("a", "First")), {1}, extra_audio="source-m4a")
+        self.assertEqual(calls, [])
+        self.assertEqual(report.skipped, 1)
+
+    def test_native_audio_copy_alone_does_not_count_as_a_saved_video(self):
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].audio.m4a").write_bytes(b"audio")
+        modules, calls, _active, _listed = fake_yt_dlp()
+        self.run_listing(modules, self.listing(("a", "First")), {1})
+        self.assertEqual(len(calls), 1)
+
+    def test_missing_source_audio_keeps_the_saved_video_and_says_so(self):
+        modules, _calls, _active, _listed = fake_yt_dlp(fail_format="bestaudio[ext=m4a]")
+        report = self.run_listing(modules, self.listing(("a", "First")), {1}, extra_audio="source-m4a")
+        self.assertEqual(report.done, 0)
+        self.assertEqual(len(report.failed), 1)
+        self.assertIn("видео сохранено", report.failed[0])
+        self.assertIn("M4A", report.failed[0])
+
     def test_single_video_passes_headers_and_skips_playlist(self):
         modules, calls, _active, _listed = fake_yt_dlp()
         with mock.patch.dict(sys.modules, modules):
@@ -319,6 +440,139 @@ class DownloadTests(unittest.TestCase):
         self.assertTrue(options["noplaylist"])
         self.assertEqual(options["http_headers"], {"Referer": "https://example.com/"})
         self.assertEqual(options["format"], "bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]")
+
+    def test_audio_only_source_m4a_is_one_pass_and_no_video(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        with mock.patch.dict(sys.modules, modules):
+            report = download_video("https://www.youtube.com/watch?v=a",
+                                    DownloadOptions(folder=self.folder, audio_only=True,
+                                                    extra_audio="source-m4a"),
+                                    self.cancel, self.record)
+        self.assertEqual((report.done, len(calls)), (1, 1))
+        options = calls[0][1]
+        self.assertEqual(options["format"], "bestaudio[ext=m4a]")
+        self.assertTrue(options["outtmpl"].endswith("[%(id)s].audio.%(ext)s"))
+        self.assertNotIn("postprocessors", options)
+        self.assertNotIn("merge_output_format", options)
+
+    def test_audio_only_mp3_is_320k_and_does_not_keep_the_video(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        with mock.patch.dict(sys.modules, modules):
+            download_video("https://www.youtube.com/watch?v=a",
+                           DownloadOptions(folder=self.folder, audio_only=True, extra_audio="mp3"),
+                           self.cancel, self.record)
+        self.assertEqual(len(calls), 1)
+        options = calls[0][1]
+        self.assertEqual(options["format"], "bestaudio")
+        self.assertEqual(options["postprocessors"], [
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "320"}])
+        self.assertNotIn("keepvideo", options)
+
+    def test_audio_only_flac(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        with mock.patch.dict(sys.modules, modules):
+            download_video("https://www.youtube.com/watch?v=a",
+                           DownloadOptions(folder=self.folder, audio_only=True, extra_audio="flac"),
+                           self.cancel, self.record)
+        self.assertEqual(calls[0][1]["postprocessors"],
+                         [{"key": "FFmpegExtractAudio", "preferredcodec": "flac"}])
+        self.assertNotIn("keepvideo", calls[0][1])
+
+    def test_audio_only_skips_audio_already_saved(self):
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].audio.m4a").write_bytes(b"audio")
+        modules, calls, _active, _listed = fake_yt_dlp()
+        report = self.run_listing(modules, self.listing(("a", "First")), {1},
+                                  audio_only=True, extra_audio="source-m4a")
+        self.assertEqual(calls, [])
+        self.assertEqual(report.skipped, 1)
+
+    def test_audio_only_does_not_count_a_saved_video_as_audio(self):
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].mp4").write_bytes(b"video")
+        modules, calls, _active, _listed = fake_yt_dlp()
+        self.run_listing(modules, self.listing(("a", "First")), {1},
+                         audio_only=True, extra_audio="source-m4a")
+        self.assertEqual(len(calls), 1)
+
+    def test_audio_only_mp3_downloads_under_a_temporary_name_then_takes_the_audio_name(self):
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].audio.webm").write_bytes(b"saved source copy, must stay")
+        temporary = folder / "001 - First [a].audio-src.mp3"
+
+        def yt_dlp_finished_the_mp3(_url):
+            temporary.write_bytes(b"mp3")
+
+        modules, calls, _active, _listed = fake_yt_dlp(on_download=yt_dlp_finished_the_mp3)
+        report = self.run_listing(modules, self.listing(("a", "First")), {1},
+                                  audio_only=True, extra_audio="mp3")
+        self.assertEqual(report.done, 1)
+        self.assertTrue(calls[0][1]["outtmpl"].endswith("[%(id)s].audio-src.%(ext)s"))
+        self.assertFalse(temporary.exists())
+        self.assertTrue((folder / "001 - First [a].audio.mp3").exists())
+        self.assertEqual((folder / "001 - First [a].audio.webm").read_bytes(),
+                         b"saved source copy, must stay")
+
+    def test_temporary_audio_file_is_not_taken_for_a_saved_video(self):
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].audio-src.webm").write_bytes(b"unfinished audio")
+        modules, calls, _active, _listed = fake_yt_dlp()
+        self.run_listing(modules, self.listing(("a", "First")), {1})
+        self.assertEqual(len(calls), 1)
+
+    def test_audio_only_without_a_format_fails_with_a_clear_message(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        report = self.run_listing(modules, self.listing(("a", "First")), {1}, audio_only=True)
+        self.assertEqual(calls, [])
+        self.assertIn("не выбран формат аудио", report.failed[0])
+
+    def test_audio_only_list_numbers_files_and_downloads_each_once(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        report = self.run_listing(modules, self.listing(("a", "First"), ("b", "Second")), {1, 2},
+                                  audio_only=True, extra_audio="mp3")
+        self.assertEqual(report.done, 2)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0][1]["outtmpl"].endswith("001 - %(title)s [%(id)s].audio-src.%(ext)s"))
+        self.assertTrue(calls[1][1]["outtmpl"].endswith("002 - %(title)s [%(id)s].audio-src.%(ext)s"))
+
+    def test_forbidden_link_is_retried_and_the_download_completes(self):
+        url = "https://www.youtube.com/watch?v=a"
+        modules, calls, _active, _listed = fake_yt_dlp(transient={url: 2})
+        with mock.patch("downloader.RETRY_DELAYS", (0, 0, 0)):
+            report = self.run_listing(modules, self.listing(("a", "First")), {1})
+        self.assertEqual(report.done, 1)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(any("повтор 2 из 4" in u.text for u in self.updates))
+
+    def test_retries_stop_at_the_limit_and_the_error_still_says_403(self):
+        url = "https://www.youtube.com/watch?v=a"
+        modules, calls, _active, _listed = fake_yt_dlp(transient={url: 99})
+        with mock.patch("downloader.RETRY_DELAYS", (0, 0, 0)):
+            report = self.run_listing(modules, self.listing(("a", "First")), {1})
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(report.done, 0)
+        self.assertIn("403", report.failed[0])
+
+    def test_unavailable_video_is_not_retried(self):
+        url = "https://www.youtube.com/watch?v=a"
+        modules, calls, _active, _listed = fake_yt_dlp(failing={url})
+        with mock.patch("downloader.RETRY_DELAYS", (0, 0, 0)):
+            report = self.run_listing(modules, self.listing(("a", "First")), {1})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(report.failed), 1)
+
+    def test_audio_only_forbidden_link_is_retried_too(self):
+        url = "https://www.youtube.com/watch?v=a"
+        modules, calls, _active, _listed = fake_yt_dlp(transient={url: 1})
+        with mock.patch("downloader.RETRY_DELAYS", (0, 0, 0)):
+            report = self.run_listing(modules, self.listing(("a", "First")), {1},
+                                      audio_only=True, extra_audio="source-m4a")
+        self.assertEqual(report.done, 1)
+        self.assertEqual(len(calls), 2)
 
     def test_percent_sign_in_folder_is_escaped_for_yt_dlp(self):
         self.folder = self.folder / "100% done"

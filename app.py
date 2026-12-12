@@ -6,17 +6,21 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import (
+    QEvent, QItemSelectionModel, QObject, QPoint, QSettings, QThread, QTimer, QUrl, Qt, Signal, Slot,
+)
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from capture import CaptureDialog
 from downloader import (
-    DownloadOptions, DownloadReport, ItemUpdate, Listing, classify, download_listing,
-    download_video, is_web_url, list_audio_tracks, list_entries, youtube_playlist_id,
+    DownloadOptions, DownloadQueue, DownloadReport, ItemUpdate, Listing, classify,
+    download_listing, download_video, is_web_url, list_audio_tracks, list_entries,
+    move_items, move_to_position, youtube_playlist_id,
 )
 
 STATE_TEXT = {
@@ -27,6 +31,20 @@ STATE_TEXT = {
     "failed": "Ошибка",
     "cancelled": "Отменено",
 }
+
+
+SETTINGS_NAME = "UniversalVideoDownloader"
+
+
+def saved_folder() -> str:
+    """The download folder the user chose last time (stored in the user's settings)."""
+    return str(QSettings(SETTINGS_NAME, SETTINGS_NAME).value("last_folder", "") or "")
+
+
+def remember_folder(path: str) -> None:
+    settings = QSettings(SETTINGS_NAME, SETTINGS_NAME)
+    settings.setValue("last_folder", path)
+    settings.sync()
 
 
 class AnalyzeWorker(QObject):
@@ -72,7 +90,7 @@ class Job:
     url: str
     options: DownloadOptions
     listing: Listing | None = None
-    selected: frozenset[int] = frozenset()
+    queue: DownloadQueue | None = None   # the ticked videos of a list, in download order
 
 
 class DownloadWorker(QObject):
@@ -89,12 +107,12 @@ class DownloadWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
-            if self.job.listing is None:
+            if self.job.listing is None or self.job.queue is None:
                 report: DownloadReport = download_video(
                     self.job.url, self.job.options, self.stop, self.item_updated.emit)
             else:
                 report = download_listing(
-                    self.job.listing, self.job.selected, self.job.options, self.stop,
+                    self.job.listing, self.job.queue, self.job.options, self.stop,
                     self.item_updated.emit)
             self.succeeded.emit(report)
         except Exception as exc:
@@ -112,9 +130,18 @@ class MainWindow(QMainWindow):
         self._job_is_list = False
         self._listing: Listing | None = None
         self._listing_request = ""
-        self._rows: dict[int, int] = {}
+        self._order: list[int] = []          # entry numbers in list order = queue order
+        self._rows: dict[int, int] = {}      # entry number -> table row
         self._percent: dict[int, float] = {}
         self._states: dict[int, str] = {}
+        self._queue: DownloadQueue | None = None
+        # Mouse state for clicks and drags in the list (see _viewport_event)
+        self._press_row: int | None = None
+        self._press_pos = QPoint()
+        self._press_col0 = False
+        self._press_was_selected = False
+        self._dragging = False
+        self._dragged: set[int] = set()
         self.thread: QThread | None = None
         self.worker: DownloadWorker | None = None
         self.list_thread: QThread | None = None
@@ -174,6 +201,11 @@ class MainWindow(QMainWindow):
         self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.viewport().installEventFilter(self)
+        # Thin line that shows where a dragged video will land.
+        self._drop_line = QFrame(self.table.viewport())
+        self._drop_line.setStyleSheet("background: #3478f6;")
+        self._drop_line.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._drop_line.hide()
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(0, 36)
@@ -191,13 +223,33 @@ class MainWindow(QMainWindow):
         self.select_all.clicked.connect(lambda: self._set_all_checked(True))
         self.select_none = QPushButton("Снять все")
         self.select_none.clicked.connect(lambda: self._set_all_checked(False))
+        self.order_label = QLabel("Порядок:")
+        self.order_label.setToolTip("Видео качаются по одному, сверху вниз. Порядок меняется перетаскиванием "
+                                    "строки за любую колонку, кроме галочки, или кнопками. "
+                                    "Можно менять и во время загрузки.")
+        self.move_top = QPushButton("Наверх")
+        self.move_top.setToolTip("Выделенные видео качаются раньше остальных")
+        self.move_up = QPushButton("Вверх")
+        self.move_down = QPushButton("Вниз")
+        self.move_top.clicked.connect(lambda: self._move("top"))
+        self.move_up.clicked.connect(lambda: self._move("up"))
+        self.move_down.clicked.connect(lambda: self._move("down"))
         self.selection_label = QLabel()
         list_row.addWidget(self.select_all)
         list_row.addWidget(self.select_none)
+        list_row.addSpacing(16)
+        list_row.addWidget(self.order_label)
+        list_row.addWidget(self.move_top)
+        list_row.addWidget(self.move_up)
+        list_row.addWidget(self.move_down)
         list_row.addStretch(1)
         list_row.addWidget(self.selection_label)
         self.list_bar.setVisible(False)
         root.addWidget(self.list_bar)
+
+        self.audio_only = QCheckBox("Скачать только аудио, без видео")
+        self.audio_only.toggled.connect(lambda _checked: self._refresh_controls())
+        root.addWidget(self.audio_only)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -219,10 +271,12 @@ class MainWindow(QMainWindow):
         self.analyze_button.clicked.connect(self.analyze)
         audio_row.addWidget(self.audio, 1)
         audio_row.addWidget(self.analyze_button)
+        # The source's own audio comes first; it is saved without re-encoding.
         self.extra_audio = QComboBox()
-        self.extra_audio.addItem("Не сохранять", None)
-        self.extra_audio.addItem("MP3, 320 kbps", "mp3")
-        self.extra_audio.addItem("FLAC, без потерь", "flac")
+        self.extra_audio.addItem("Исходный M4A (AAC), как есть", "source-m4a")
+        self.extra_audio.addItem("Исходный WebM (Opus), как есть", "source-webm")
+        self.extra_audio.addItem("MP3, 320 kbps (перекодирование)", "mp3")
+        self.extra_audio.addItem("FLAC, без потерь (перекодирование)", "flac")
 
         grid.addWidget(QLabel("Качество"), 0, 0)
         grid.addWidget(self.quality, 1, 0)
@@ -237,11 +291,16 @@ class MainWindow(QMainWindow):
 
         folder_row = QHBoxLayout()
         folder_row.addWidget(QLabel("Папка"))
-        self.folder = QLineEdit(str(Path.home() / "Downloads"))
+        self.folder = QLineEdit(saved_folder() or str(Path.home() / "Downloads"))
+        self.folder.editingFinished.connect(self._save_folder)
         self.pick = QPushButton("Выбрать…")
         self.pick.clicked.connect(self.choose_folder)
+        self.open_folder = QPushButton("Открыть")
+        self.open_folder.setToolTip("Открыть папку для сохранения в проводнике")
+        self.open_folder.clicked.connect(self.show_folder)
         folder_row.addWidget(self.folder, 1)
         folder_row.addWidget(self.pick)
+        folder_row.addWidget(self.open_folder)
         root.addLayout(folder_row)
 
         self.bar = QProgressBar()
@@ -303,6 +362,9 @@ class MainWindow(QMainWindow):
     def _reset_listing(self) -> None:
         self._listing = None
         self._listing_request = ""
+        self._order = []
+        self._states = {}
+        self._percent = {}
         self.table.setRowCount(0)
         self._rows = {}
         self.table.setVisible(False)
@@ -335,15 +397,21 @@ class MainWindow(QMainWindow):
         self.url.setEnabled(idle)
         self.playlist_check.setEnabled(idle and classify(text) == "video")
         self.check_button.setEnabled(idle and mode == "list")
-        self.table.setEnabled(idle)
-        self.list_bar.setEnabled(idle)
+        # The list stays open during a download so its order can still be changed.
+        self.table.setEnabled(self.list_thread is None)
+        self._set_checkboxes_editable(not self._busy)
+        self.select_all.setEnabled(idle)
+        self.select_none.setEnabled(idle)
+        for button in (self.move_top, self.move_up, self.move_down):
+            button.setEnabled(self.list_thread is None)
         self.folder.setEnabled(idle)
         self.pick.setEnabled(idle)
-        self.quality.setEnabled(idle)
-        self.container.setEnabled(idle)
+        audio_only = self.audio_only.isChecked()
+        self.quality.setEnabled(idle and not audio_only)
+        self.container.setEnabled(idle and not audio_only)
         self.extra_audio.setEnabled(idle)
-        self.audio.setEnabled(idle and mode == "single")
-        self.analyze_button.setEnabled(idle and mode in {"single", "web"})
+        self.audio.setEnabled(idle and mode == "single" and not audio_only)
+        self.analyze_button.setEnabled(idle and mode in {"single", "web"} and not audio_only)
         self.capture_button.setEnabled(idle)
         self.download.setEnabled(idle and bool(text))
         self.cancel.setEnabled(self._busy)
@@ -358,6 +426,26 @@ class MainWindow(QMainWindow):
         value = QFileDialog.getExistingDirectory(self, "Папка для сохранения", self.folder.text())
         if value:
             self.folder.setText(value)
+            self._save_folder()
+
+    def show_folder(self) -> None:
+        """Open the download folder in Explorer; it is created first if it does not exist yet."""
+        text = self.folder.text().strip()
+        if not text:
+            QMessageBox.information(self, "Папка не выбрана", "Сначала выберите папку для сохранения.")
+            return
+        path = Path(text).expanduser()
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "Ошибка папки", str(exc))
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _save_folder(self) -> None:
+        text = self.folder.text().strip()
+        if text:
+            remember_folder(text)
 
     # --- choosing videos from a list -----------------------------------------
 
@@ -403,12 +491,35 @@ class MainWindow(QMainWindow):
         self._refresh_controls()
 
     def _fill_table(self, listing: Listing) -> None:
-        self.table.setRowCount(len(listing.entries))
+        self._order = [entry.number for entry in listing.entries]
+        self._states = {}
+        self._percent = {}
+        self._draw_table({})
+
+    def _checkbox_flags(self) -> Qt.ItemFlag:
+        if self._busy:
+            return Qt.ItemFlag.ItemIsEnabled
+        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+
+    def _set_checkboxes_editable(self, editable: bool) -> None:
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None:
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled
+                              | (Qt.ItemFlag.ItemIsUserCheckable if editable else Qt.ItemFlag.NoItemFlags))
+
+    def _draw_table(self, checked: dict[int, bool]) -> None:
+        """Draw the list in `self._order`, keeping each video's checkbox, status and progress."""
+        by_number = {entry.number: entry for entry in self._listing.entries}
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(self._order))
         self._rows = {}
-        for row, entry in enumerate(listing.entries):
+        for row, number in enumerate(self._order):
+            entry = by_number[number]
             check = QTableWidgetItem()
-            check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-            check.setCheckState(Qt.CheckState.Checked)
+            check.setFlags(self._checkbox_flags())
+            is_checked = checked.get(number, True)
+            check.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
             self.table.setItem(row, 0, check)
             self.table.setItem(row, 1, QTableWidgetItem(str(entry.number)))
             self.table.setItem(row, 2, QTableWidgetItem(entry.title))
@@ -418,25 +529,119 @@ class MainWindow(QMainWindow):
             bar.setValue(0)
             bar.setTextVisible(False)
             self.table.setCellWidget(row, 4, bar)
-            self._rows[entry.number] = row
+            self._rows[number] = row
+        for number, state in self._states.items():
+            self._set_row(number, state, self._percent.get(number, 0.0))
         self.table.setVisible(True)
         self.list_bar.setVisible(True)
         self._recount_selection()
 
     def eventFilter(self, obj, event):  # type: ignore[no-untyped-def]
-        """A plain click on the checkbox column toggles the check, not the selection."""
-        if (obj is self.table.viewport() and event.type() == QEvent.Type.MouseButtonPress
-                and event.button() == Qt.MouseButton.LeftButton
-                and not event.modifiers() & (Qt.KeyboardModifier.ShiftModifier
-                                             | Qt.KeyboardModifier.ControlModifier)):
-            index = self.table.indexAt(event.position().toPoint())
-            if index.isValid() and index.column() == 0 and self._listing is not None:
-                self._toggle_checkbox(index.row())
-                return True
+        if obj is self.table.viewport() and self._viewport_event(event):
+            return True
         return super().eventFilter(obj, event)
+
+    def _viewport_event(self, event) -> bool:
+        """Plain clicks select, a click on the checkbox column toggles it, and dragging moves rows.
+
+        Shift and Ctrl selection is left to the table itself.
+        """
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            return self._press(event)
+        if self._press_row is None:
+            return False
+        if kind == QEvent.Type.MouseMove:
+            self._drag_move(event.position().toPoint())
+            return True
+        if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self._release(event.position().toPoint())
+            return True
+        return False
+
+    def _press(self, event) -> bool:
+        modifiers = Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+        if self._listing is None or event.modifiers() & modifiers:
+            return False
+        pos = event.position().toPoint()
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return False
+        row = index.row()
+        self._press_row = row
+        self._press_pos = pos
+        self._press_col0 = index.column() == 0
+        self._press_was_selected = row in self._selected_rows()
+        self._dragging = False
+        self.table.setFocus()
+        if not self._press_col0 and not self._press_was_selected:
+            self._select_rows({row})
+        return True
+
+    def _drag_move(self, pos) -> None:
+        if not self._dragging:
+            if (pos - self._press_pos).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._dragging = True
+            if self._press_row not in self._selected_rows():
+                self._select_rows({self._press_row})
+            self._dragged = {self._order[row] for row in self._selected_rows() if row < len(self._order)}
+            self.table.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+        self._show_drop_line(self._boundary_at(pos))
+
+    def _release(self, pos) -> None:
+        if self._dragging:
+            self._drop_line.hide()
+            self.table.viewport().unsetCursor()
+            self._apply_drop(self._dragged, self._boundary_at(pos))
+        elif self._press_col0:
+            self._toggle_checkbox(self._press_row)
+        elif self._press_was_selected:
+            self._select_rows({self._press_row})  # a plain click narrows a selection to this row
+        self._press_row = None
+        self._dragging = False
+        self._dragged = set()
+
+    def _boundary_at(self, pos) -> int:
+        """Index in the order that a drop at this point goes in front of (len = at the end)."""
+        count = self.table.rowCount()
+        row = self.table.rowAt(pos.y())
+        if row < 0:
+            return 0 if pos.y() < 0 else count
+        rect = self.table.visualRect(self.table.model().index(row, 0))
+        return row if pos.y() < rect.center().y() else row + 1
+
+    def _show_drop_line(self, boundary: int) -> None:
+        count = self.table.rowCount()
+        if count == 0:
+            return
+        if boundary < count:
+            y = self.table.rowViewportPosition(boundary)
+        else:
+            y = self.table.rowViewportPosition(count - 1) + self.table.rowHeight(count - 1)
+        self._drop_line.setGeometry(0, y - 1, self.table.viewport().width(), 3)
+        self._drop_line.show()
+        self._drop_line.raise_()
+
+    def _apply_drop(self, picked: set[int], position: int) -> None:
+        if self._listing is None or self.list_thread is not None or not picked:
+            return
+        self._apply_order(move_to_position(self._order, picked, position), picked)
+
+    def _select_rows(self, rows: set[int]) -> None:
+        self.table.clearSelection()
+        model = self.table.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        for row in rows:
+            model.select(self.table.model().index(row, 0), flags)
+
+    def _selected_rows(self) -> set[int]:
+        return {index.row() for index in self.table.selectionModel().selectedIndexes()}
 
     def _toggle_checkbox(self, row: int) -> None:
         """Explorer-like: a checkbox on a selected row changes every selected row, otherwise just this one."""
+        if self._busy:
+            return  # the ticked videos are fixed once the download has started
         item = self.table.item(row, 0)
         if item is None:
             return
@@ -456,21 +661,57 @@ class MainWindow(QMainWindow):
             if item is not None:
                 item.setCheckState(state)
 
-    def _selected_numbers(self) -> set[int]:
-        if self._listing is None:
-            return set()
-        chosen: set[int] = set()
-        for row, entry in enumerate(self._listing.entries):
+    def _checked_map(self) -> dict[int, bool]:
+        result: dict[int, bool] = {}
+        for row, number in enumerate(self._order):
             item = self.table.item(row, 0)  # rows are still being filled while the table loads
-            if item is not None and item.checkState() == Qt.CheckState.Checked:
-                chosen.add(entry.number)
-        return chosen
+            if item is not None:
+                result[number] = item.checkState() == Qt.CheckState.Checked
+        return result
+
+    def _checked_numbers(self) -> list[int]:
+        """Ticked videos in list order, which is also the download order."""
+        checked = self._checked_map()
+        return [number for number in self._order if checked.get(number)]
 
     def _recount_selection(self) -> None:
         if self._listing is None:
             self.selection_label.setText("")
             return
-        self.selection_label.setText(f"Выбрано: {len(self._selected_numbers())} из {len(self._listing.entries)}")
+        self.selection_label.setText(f"Выбрано: {len(self._checked_numbers())} из {len(self._listing.entries)}")
+
+    def _move(self, where: str) -> None:
+        """Move the highlighted videos to the top, or one step up or down.
+
+        Works during a download too: a video that is already running keeps running,
+        and the waiting ones start in the new order.
+        """
+        if self._listing is None or self.list_thread is not None:
+            return
+        rows = {index.row() for index in self.table.selectionModel().selectedIndexes()}
+        picked = {self._order[row] for row in rows if row < len(self._order)}
+        if not picked:
+            self.status.setText("Выделите видео, которое нужно переместить")
+            return
+        self._apply_order(move_items(self._order, picked, where), picked)
+
+    def _apply_order(self, order: list[int], picked: set[int]) -> None:
+        """Show a new list order and keep the moved videos highlighted; the queue follows it."""
+        checked = self._checked_map()
+        self._order = order
+        self._draw_table(checked)
+        self._select_numbers(picked)
+        if self._queue is not None:
+            self._queue.reorder(self._order)
+
+    def _select_numbers(self, numbers: set[int]) -> None:
+        self.table.clearSelection()
+        model = self.table.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        for number in numbers:
+            row = self._rows.get(number)
+            if row is not None:
+                model.select(self.table.model().index(row, 0), flags)
 
     # --- download -----------------------------------------------------------
 
@@ -488,34 +729,40 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.critical(self, "Ошибка папки", str(exc))
             return
+        self._save_folder()
 
         mode = self._mode()
         listing: Listing | None = None
-        selected: frozenset[int] = frozenset()
+        queue: DownloadQueue | None = None
         if mode == "list":
             if self._listing is None or self._listing_request != url:
                 self.load_list()
                 return
-            selected = frozenset(self._selected_numbers())
-            if not selected:
+            numbers = self._checked_numbers()
+            if not numbers:
                 QMessageBox.information(self, "Ничего не выбрано", "Отметьте хотя бы одно видео.")
                 return
+            by_number = {entry.number: entry for entry in self._listing.entries}
+            queue = DownloadQueue(by_number[number] for number in numbers)
             listing = self._listing
 
+        audio_only = self.audio_only.isChecked()
         options = DownloadOptions(
             folder=folder,
             container=str(self.container.currentData()),
             max_height=self.quality.currentData(),
-            audio_format_id=None if mode == "list" else self.selected_audio_id(),
+            audio_format_id=None if mode == "list" or audio_only else self.selected_audio_id(),
             extra_audio=self.extra_audio.currentData(),
+            audio_only=audio_only,
             # Captured stream headers belong to one stream; never send them to a list.
             http_headers={} if mode == "list" else dict(self.captured_headers),
         )
-        self._begin_job(Job(url=url, options=options, listing=listing, selected=selected))
+        self._begin_job(Job(url=url, options=options, listing=listing, queue=queue))
 
     def _begin_job(self, job: Job) -> None:
-        self._job_is_list = job.listing is not None
-        numbers = sorted(job.selected) if self._job_is_list else [1]
+        self._job_is_list = job.queue is not None
+        self._queue = job.queue
+        numbers = [entry.number for entry in job.queue.snapshot()] if job.queue is not None else [1]
         self._percent = {number: 0.0 for number in numbers}
         self._states = {number: "queued" for number in numbers}
         for number in numbers:
@@ -633,6 +880,7 @@ class MainWindow(QMainWindow):
     def _download_thread_finished(self) -> None:
         self.thread = None
         self.worker = None
+        self._queue = None
         self._busy = False
         self._refresh_controls()
 
@@ -709,6 +957,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self.stop.set()
+        self._save_folder()
         event.accept()
 
 

@@ -7,10 +7,9 @@ from __future__ import annotations
 import re
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable, Sequence
 from urllib.parse import parse_qs, urlparse
 
 _UNSAFE_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -19,6 +18,13 @@ _CHANNEL_PATH = re.compile(
 )
 _VIDEO_EXT = (".mp4", ".mkv", ".webm")
 _PARTIAL_EXT = (".part", ".ytdl", ".temp")
+# Audio that YouTube already has, saved as it is (no re-encoding): option -> (file extension, yt-dlp format).
+NATIVE_AUDIO = {
+    "source-m4a": ("m4a", "bestaudio[ext=m4a]"),
+    "source-webm": ("webm", "bestaudio[ext=webm]"),
+}
+# Audio made from the video by re-encoding (ffmpeg).
+RE_ENCODED_AUDIO = ("mp3", "flac")
 
 UpdateCallback = Callable[["ItemUpdate"], None]
 
@@ -51,7 +57,9 @@ class DownloadOptions:
     container: str = "mp4"                  # mp4 | mkv | webm
     max_height: int | None = None
     audio_format_id: str | None = None      # alternative dub track, single video only
-    extra_audio: str | None = None          # None | "mp3" | "flac": also save the audio next to the video
+    # None | "mp3" | "flac" (re-encoded) | "source-m4a" | "source-webm" (YouTube's own audio, as is)
+    extra_audio: str | None = None
+    audio_only: bool = False                # True: save only the audio chosen in extra_audio, no video
     http_headers: dict[str, str] = field(default_factory=dict)
 
 
@@ -80,6 +88,64 @@ class _Outcome:
     state: str
     title: str = ""
     error: str = ""
+
+
+class DownloadQueue:
+    """Videos waiting to be downloaded, in the order they will start. Thread-safe.
+
+    The window may reorder it while a download runs. The video being downloaded
+    is not affected; only the ones still waiting move.
+    """
+
+    def __init__(self, entries: Iterable[Entry]) -> None:
+        self._lock = threading.Lock()
+        self._pending = list(entries)
+
+    def snapshot(self) -> list[Entry]:
+        with self._lock:
+            return list(self._pending)
+
+    def pop(self) -> Entry | None:
+        with self._lock:
+            return self._pending.pop(0) if self._pending else None
+
+    def reorder(self, numbers: Sequence[int]) -> None:
+        """Start order follows `numbers`. Waiting entries that are not listed keep their order at the end."""
+        with self._lock:
+            rank = {number: index for index, number in enumerate(numbers)}
+            self._pending.sort(key=lambda entry: rank.get(entry.number, len(rank)))
+
+
+def move_items(order: Sequence[int], picked: set[int], where: str) -> list[int]:
+    """Move the picked numbers to the top, one step up, or one step down.
+
+    The picked items keep their order among themselves.
+    """
+    result = list(order)
+    if where == "top":
+        return [n for n in result if n in picked] + [n for n in result if n not in picked]
+    if where == "up":
+        for i in range(1, len(result)):
+            if result[i] in picked and result[i - 1] not in picked:
+                result[i - 1], result[i] = result[i], result[i - 1]
+    elif where == "down":
+        for i in range(len(result) - 2, -1, -1):
+            if result[i] in picked and result[i + 1] not in picked:
+                result[i], result[i + 1] = result[i + 1], result[i]
+    else:
+        raise ValueError(f"unknown move: {where}")
+    return result
+
+
+def move_to_position(order: Sequence[int], picked: set[int], position: int) -> list[int]:
+    """Drop the picked numbers in front of order[position] (or at the end when position == len(order)).
+
+    The picked items keep their order among themselves. Used for drag and drop.
+    """
+    remaining = [n for n in order if n not in picked]
+    before = sum(1 for n in order[:position] if n not in picked)
+    moved = [n for n in order if n in picked]
+    return remaining[:before] + moved + remaining[before:]
 
 
 # --- URL helpers -------------------------------------------------------------
@@ -271,32 +337,34 @@ def _escape_template(folder: Path) -> str:
     return str(folder).replace("%", "%%")
 
 
-def _template(folder: Path, number: int | None) -> str:
+def _template(folder: Path, number: int | None, suffix: str = "") -> str:
     prefix = f"{number:03d} - " if number is not None else ""
-    return f"{_escape_template(folder)}/{prefix}%(title)s [%(id)s].%(ext)s"
+    return f"{_escape_template(folder)}/{prefix}%(title)s [%(id)s]{suffix}.%(ext)s"
+
+
+def _postprocessor(extra_audio: str) -> dict:
+    """The ffmpeg step that cuts MP3 or FLAC out of the downloaded audio."""
+    if extra_audio == "mp3":
+        # 320 kbps is the top MP3 bitrate; the source is YouTube's audio, so this is a re-encode.
+        return {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "320"}
+    return {"key": "FFmpegExtractAudio", "preferredcodec": "flac"}
 
 
 def _audio_options(extra_audio: str | None) -> dict:
-    """Also keep the video and write a separate audio file next to it."""
-    if extra_audio == "mp3":
-        # 320 kbps is the top MP3 bitrate; the source is YouTube's audio, so this is a re-encode.
-        post = {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "320"}
-    elif extra_audio == "flac":
-        post = {"key": "FFmpegExtractAudio", "preferredcodec": "flac"}
-    else:
+    """Also keep the video and write a re-encoded audio file next to it."""
+    if extra_audio not in RE_ENCODED_AUDIO:
         return {}
-    return {"keepvideo": True, "postprocessors": [post]}
+    return {"keepvideo": True, "postprocessors": [_postprocessor(extra_audio)]}
 
 
-def _ydl_options(outtmpl: str, opts: DownloadOptions, progress: Callable[[dict], None],
-                 postprocess: Callable[[dict], None], *, audio_format_id: str | None,
-                 headers: dict[str, str] | None) -> dict:
+def _ydl_options(outtmpl: str, *, selector: str, progress: Callable[[dict], None],
+                 postprocess: Callable[[dict], None], headers: dict[str, str] | None,
+                 merge_to: str | None = None, extra: dict | None = None) -> dict:
     import imageio_ffmpeg
 
     options = {
-        "format": format_selector(opts.container, opts.max_height, audio_format_id),
+        "format": selector,
         "outtmpl": outtmpl,
-        "merge_output_format": opts.container,
         "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
         "noplaylist": True,
         "windowsfilenames": sys.platform.startswith("win"),
@@ -310,7 +378,9 @@ def _ydl_options(outtmpl: str, opts: DownloadOptions, progress: Callable[[dict],
         "retries": 10,
         "fragment_retries": 10,
     }
-    options.update(_audio_options(opts.extra_audio))
+    if merge_to:
+        options["merge_output_format"] = merge_to
+    options.update(extra or {})
     return options
 
 
@@ -325,13 +395,18 @@ def _details(done: float, total: float | None, data: dict) -> str:
     return text
 
 
-def _progress_hooks(cancel: threading.Event, emit: Callable[[float, str], None]):
-    """Turn yt-dlp progress events into one 0..100 percent per video.
+def _progress_hooks(cancel: threading.Event, emit: Callable[[float, str], None],
+                    start: float = 0.0, span: float = 100.0):
+    """Turn yt-dlp progress events into one percent per download pass.
 
-    A video with separate video and audio streams reports two downloads, so the
-    percent covers both streams in turn instead of jumping back to zero.
+    A pass with separate video and audio streams reports two downloads, so the
+    percent covers both streams in turn instead of jumping back to zero. The pass
+    fills the range start..start+span, so several passes can share one bar.
     """
     finished = {"streams": 0}
+
+    def scaled(percent: float) -> float:
+        return start + span * percent / 100
 
     def progress(data: dict) -> None:
         if cancel.is_set():
@@ -342,17 +417,24 @@ def _progress_hooks(cancel: threading.Event, emit: Callable[[float, str], None])
             done = data.get("downloaded_bytes") or 0
             total = data.get("total_bytes") or data.get("total_bytes_estimate")
             fraction = min(done / total, 1.0) if total else 0.0
-            emit((finished["streams"] + fraction) / streams * 100, _details(done, total, data))
+            emit(scaled((finished["streams"] + fraction) / streams * 100), _details(done, total, data))
         elif status == "finished":
             finished["streams"] += 1
             text = "Объединение видео и аудио…" if streams > 1 and finished["streams"] == streams else ""
-            emit(finished["streams"] / streams * 100, text)
+            emit(scaled(finished["streams"] / streams * 100), text)
 
     def postprocess(data: dict) -> None:
         if cancel.is_set():
             raise CancelledDownload()
         if data.get("status") == "started":
-            emit(100.0, "Сохранение аудио…")
+            name = str(data.get("postprocessor") or "")
+            if "Extract" in name:
+                text = "Сохранение аудио…"
+            elif "Merg" in name:
+                text = "Объединение видео и аудио…"
+            else:
+                text = ""
+            emit(scaled(100.0), text)
 
     return progress, postprocess
 
@@ -370,23 +452,140 @@ def _remove_stream_parts(folder: Path, video_id: str) -> None:
             path.unlink(missing_ok=True)
 
 
-def _is_done(folder: Path, video_id: str, extra_audio: str | None) -> bool:
-    """A video counts as downloaded when its finished file is in the folder (not a .part)."""
+def _saved_files(folder: Path, video_id: str) -> list[Path]:
+    """Finished files of one video: `[id].ext`, without stream parts, partial files or the native audio copy."""
+    if not video_id or not folder.is_dir():
+        return []
+    marker = f"[{video_id}]."
+    stream_marker = f"[{video_id}].f"        # separate streams, e.g. `[id].f396.mp4`
+    audio_marker = f"[{video_id}].audio"     # audio copies: `.audio.<ext>` and the `.audio-src` temporary
+    return [path for path in folder.iterdir()
+            if path.is_file() and marker in path.name and stream_marker not in path.name
+            and audio_marker not in path.name and not path.name.endswith(_PARTIAL_EXT)]
+
+
+def _rename_converted(folder: Path, video_id: str, ext: str) -> None:
+    """Give the finished MP3/FLAC its `.audio` name (yt-dlp named it after the `.audio-src` download).
+
+    The download itself is named `.audio-src` so it can never overwrite or delete a saved
+    `.audio.<ext>` copy of the same source (YouTube's own M4A or WebM).
+    """
+    if not video_id or not folder.is_dir():
+        return
+    for path in folder.iterdir():
+        if (path.is_file() and f"[{video_id}].audio-src." in path.name
+                and path.suffix.lower() == f".{ext}"):
+            path.replace(path.with_name(path.name.replace(".audio-src.", ".audio.")))
+
+
+def _audio_copy_saved(folder: Path, video_id: str, ext: str) -> bool:
+    """The separate audio file `title [id].audio.<ext>` is in the folder (not a partial one)."""
     if not video_id or not folder.is_dir():
         return False
-    marker = f"[{video_id}]."
-    stream_marker = f"[{video_id}].f"  # separate streams, not the finished file
-    names = [path for path in folder.iterdir()
-             if path.is_file() and marker in path.name and stream_marker not in path.name
-             and not path.name.endswith(_PARTIAL_EXT)]
-    if not any(path.suffix.lower() in _VIDEO_EXT for path in names):
-        return False
-    if extra_audio:
-        return any(path.suffix.lower() == f".{extra_audio}" for path in names)
-    return True
+    marker = f"[{video_id}].audio."
+    return any(path.is_file() and marker in path.name and path.suffix.lower() == f".{ext}"
+               and not path.name.endswith(_PARTIAL_EXT)
+               for path in folder.iterdir())
 
 
 # --- Downloading --------------------------------------------------------------
+
+RETRY_DELAYS = (3, 8, 15)   # seconds to wait before the 1st, 2nd and 3rd retry of a pass
+_TEMPORARY_ERROR = re.compile(
+    r"\b(?:403|429|5\d\d)\b|forbidden|too many requests|timed out|timeout|connection (?:reset|aborted|refused)"
+    r"|remote end closed|incompleteread|temporary failure|temporarily|urlopen error|remotedisconnected",
+    re.IGNORECASE,
+)
+
+
+def _is_temporary(message: str) -> bool:
+    """A server or network hiccup that a new try can get past (not 'unavailable' or 'private')."""
+    return bool(_TEMPORARY_ERROR.search(message))
+
+
+def _emitters(emit: Callable[..., None]):
+    """Progress for the window. A retry keeps the last percent instead of jumping back to zero."""
+    last = {"percent": 0.0}
+
+    def on_progress(percent: float, text: str) -> None:
+        last["percent"] = percent
+        emit("downloading", percent, text)
+
+    def on_retry(text: str) -> None:
+        emit("downloading", last["percent"], text)
+
+    return on_progress, on_retry
+
+
+def _run_pass(options: dict, url: str, cancel: threading.Event,
+              on_retry: Callable[[str], None]) -> dict:
+    """One yt-dlp pass, retried when the server hiccups (403 on a signed link, 429, a dropped connection).
+
+    Every retry asks YouTube again, so the links are fresh, and yt-dlp resumes the partial file.
+    """
+    import yt_dlp
+
+    attempts = len(RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            with yt_dlp.YoutubeDL(options) as downloader:
+                return downloader.extract_info(url, download=True) or {}
+        except CancelledDownload:
+            raise
+        except Exception as exc:
+            if cancel.is_set() or attempt == attempts - 1 or not _is_temporary(str(exc)):
+                raise
+            on_retry(f"ошибка сервера, повтор {attempt + 2} из {attempts}")
+            if cancel.wait(RETRY_DELAYS[attempt]):
+                raise CancelledDownload()
+    return {}
+
+
+def _download_audio_only(entry: Entry, *, folder: Path, numbered: bool, opts: DownloadOptions,
+                         cancel: threading.Event, emit: Callable[..., None],
+                         headers: dict[str, str] | None) -> _Outcome:
+    """Only the audio of a video, saved as one file: `Title [id].audio.<ext>`."""
+    choice = opts.extra_audio
+    if choice in NATIVE_AUDIO:
+        ext, selector = NATIVE_AUDIO[choice]
+        extra: dict = {}
+        suffix = ".audio"
+    elif choice in RE_ENCODED_AUDIO:
+        # No keepvideo: yt-dlp deletes the downloaded source once the MP3 or FLAC is made.
+        ext, selector = choice, "bestaudio"
+        extra = {"postprocessors": [_postprocessor(choice)]}
+        suffix = ".audio-src"  # temporary name, renamed to `.audio` below
+    else:
+        message = "не выбран формат аудио"
+        emit("failed", 0.0, message)
+        return _Outcome("failed", error=f"{entry.number}. {entry.title}: {message}")
+    if _audio_copy_saved(folder, entry.video_id, ext):
+        emit("skipped", 100.0, "уже скачано")
+        return _Outcome("skipped", title=entry.title)
+
+    on_progress, on_retry = _emitters(emit)
+    progress, postprocess = _progress_hooks(cancel, on_progress)
+    options = _ydl_options(_template(folder, entry.number if numbered else None, suffix),
+                           selector=selector, progress=progress, postprocess=postprocess,
+                           headers=headers, extra=extra)
+    emit("downloading", 0.0, "")
+    try:
+        title = _run_pass(options, entry.url, cancel, on_retry).get("title") or entry.title
+    except CancelledDownload:
+        emit("cancelled")
+        return _Outcome("cancelled")
+    except Exception as exc:
+        if cancel.is_set():
+            emit("cancelled")
+            return _Outcome("cancelled")
+        message = str(exc)
+        emit("failed", 100.0, message)
+        return _Outcome("failed", error=f"{entry.number}. {entry.title}: {message}")
+    if choice in RE_ENCODED_AUDIO:
+        _rename_converted(folder, entry.video_id, ext)
+    emit("done", 100.0)
+    return _Outcome("done", title=title)
+
 
 def _download_one(entry: Entry, *, folder: Path, numbered: bool, opts: DownloadOptions,
                   cancel: threading.Event, on_update: UpdateCallback,
@@ -398,20 +597,52 @@ def _download_one(entry: Entry, *, folder: Path, numbered: bool, opts: DownloadO
     if cancel.is_set():
         emit("cancelled")
         return _Outcome("cancelled")
-    if _is_done(folder, entry.video_id, opts.extra_audio):
+    if opts.audio_only:
+        return _download_audio_only(entry, folder=folder, numbered=numbered, opts=opts,
+                                    cancel=cancel, emit=emit, headers=headers)
+
+    saved = _saved_files(folder, entry.video_id)
+    has_video = any(path.suffix.lower() in _VIDEO_EXT for path in saved)
+    native = NATIVE_AUDIO.get(opts.extra_audio or "")
+    if native:
+        native_ext, native_selector = native
+        has_audio = _audio_copy_saved(folder, entry.video_id, native_ext)
+    elif opts.extra_audio:
+        has_audio = any(path.suffix.lower() == f".{opts.extra_audio}" for path in saved)
+    else:
+        has_audio = True
+    if has_video and has_audio:
         emit("skipped", 100.0, "уже скачано")
         return _Outcome("skipped", title=entry.title)
 
-    import yt_dlp
+    # MP3 and FLAC are cut from the video file, so a missing copy means the video pass runs again.
+    need_video = not has_video or (bool(opts.extra_audio) and not native and not has_audio)
+    need_native = bool(native) and not has_audio
+    video_span = 90.0 if need_native else 100.0   # with a native audio copy, it is the last 10%
+    video_saved = False
+    stage = "video"
+    title = entry.title
 
-    progress, postprocess = _progress_hooks(
-        cancel, lambda percent, text: emit("downloading", percent, text))
-    options = _ydl_options(_template(folder, entry.number if numbered else None), opts,
-                           progress, postprocess, audio_format_id=audio_format_id, headers=headers)
+    on_progress, on_retry = _emitters(emit)
     emit("downloading", 0.0, "")
     try:
-        with yt_dlp.YoutubeDL(options) as downloader:
-            info = downloader.extract_info(entry.url, download=True) or {}
+        if need_video:
+            progress, postprocess = _progress_hooks(cancel, on_progress, 0.0, video_span)
+            options = _ydl_options(
+                _template(folder, entry.number if numbered else None),
+                selector=format_selector(opts.container, opts.max_height, audio_format_id),
+                progress=progress, postprocess=postprocess, headers=headers,
+                merge_to=opts.container, extra=_audio_options(opts.extra_audio))
+            title = _run_pass(options, entry.url, cancel, on_retry).get("title") or title
+            video_saved = True
+        if need_native:
+            stage = "audio"
+            start = video_span if need_video else 0.0
+            progress, postprocess = _progress_hooks(cancel, on_progress, start, 100.0 - start)
+            options = _ydl_options(
+                _template(folder, entry.number if numbered else None, ".audio"),
+                selector=native_selector, progress=progress, postprocess=postprocess, headers=headers)
+            _run_pass(options, entry.url, cancel, on_retry)
     except CancelledDownload:
         emit("cancelled")
         return _Outcome("cancelled")
@@ -420,25 +651,34 @@ def _download_one(entry: Entry, *, folder: Path, numbered: bool, opts: DownloadO
             emit("cancelled")
             return _Outcome("cancelled")
         message = str(exc)
+        if stage == "audio":
+            label = native[0].upper() if native else ""
+            message = f"аудио {label}: {message}"
+            if video_saved:
+                message = f"видео сохранено, {message}"
         emit("failed", 100.0, message)
         return _Outcome("failed", error=f"{entry.number}. {entry.title}: {message}")
-    if opts.extra_audio:
+    if opts.extra_audio in RE_ENCODED_AUDIO:
         _remove_stream_parts(folder, entry.video_id)
     emit("done", 100.0)
-    return _Outcome("done", title=info.get("title") or entry.title)
+    return _Outcome("done", title=title)
 
 
-def _run_entries(entries: list[Entry], *, folder: Path, numbered: bool, opts: DownloadOptions,
-                 cancel: threading.Event, on_update: UpdateCallback,
-                 headers: dict[str, str] | None = None,
-                 audio_format_id: str | None = None) -> list[_Outcome]:
-    # Every chosen video starts at once: one worker per video in the queue.
-    with ThreadPoolExecutor(max_workers=max(1, len(entries))) as pool:
-        futures = [pool.submit(_download_one, entry, folder=folder, numbered=numbered, opts=opts,
-                               cancel=cancel, on_update=on_update, headers=headers,
-                               audio_format_id=audio_format_id)
-                   for entry in entries]
-        return [future.result() for future in futures]
+def _run_queue(queue: DownloadQueue, *, folder: Path, numbered: bool, opts: DownloadOptions,
+               cancel: threading.Event, on_update: UpdateCallback,
+               headers: dict[str, str] | None = None,
+               audio_format_id: str | None = None) -> list[_Outcome]:
+    """Download the queue one video after another. The queue may be reordered while this runs.
+
+    One video at a time keeps the number of requests to YouTube low. After Cancel,
+    the videos still waiting are reported as cancelled, and nothing else starts.
+    """
+    outcomes: list[_Outcome] = []
+    while (entry := queue.pop()) is not None:
+        outcomes.append(_download_one(entry, folder=folder, numbered=numbered, opts=opts,
+                                      cancel=cancel, on_update=on_update, headers=headers,
+                                      audio_format_id=audio_format_id))
+    return outcomes
 
 
 def _report(title: str, folder: Path, is_list: bool, outcomes: list[_Outcome]) -> DownloadReport:
@@ -455,26 +695,25 @@ def download_video(url: str, opts: DownloadOptions, cancel: threading.Event,
                    on_update: UpdateCallback) -> DownloadReport:
     """One video or one stream, saved straight into opts.folder."""
     entry = Entry(number=1, video_id=youtube_video_id(url) or "", title=url, url=url)
-    outcomes = _run_entries([entry], folder=opts.folder, numbered=False, opts=opts,
-                            cancel=cancel, on_update=on_update, headers=opts.http_headers,
-                            audio_format_id=opts.audio_format_id)
+    outcomes = _run_queue(DownloadQueue([entry]), folder=opts.folder, numbered=False, opts=opts,
+                          cancel=cancel, on_update=on_update, headers=opts.http_headers,
+                          audio_format_id=opts.audio_format_id)
     title = outcomes[0].title or url
     return _report(title, opts.folder, False, outcomes)
 
 
-def download_listing(listing: Listing, selected: set[int] | frozenset[int],
-                     opts: DownloadOptions, cancel: threading.Event,
-                     on_update: UpdateCallback) -> DownloadReport:
-    """Only the chosen videos of a playlist or channel, into a folder named after the list."""
+def download_listing(listing: Listing, queue: DownloadQueue, opts: DownloadOptions,
+                     cancel: threading.Event, on_update: UpdateCallback) -> DownloadReport:
+    """The videos in the queue, one by one, into a folder named after the list."""
     folder = Path(opts.folder) / safe_name(listing.title)
-    chosen = [entry for entry in listing.entries if entry.number in selected]
+    chosen = queue.snapshot()
     for entry in chosen:
         on_update(ItemUpdate(entry.number, "queued"))
     if not chosen:
         return _report(listing.title, folder, True, [])
     folder.mkdir(parents=True, exist_ok=True)
-    outcomes = _run_entries(chosen, folder=folder, numbered=True, opts=opts,
-                            cancel=cancel, on_update=on_update)
+    outcomes = _run_queue(queue, folder=folder, numbered=True, opts=opts,
+                          cancel=cancel, on_update=on_update)
     return _report(listing.title, folder, True, outcomes)
 
 
