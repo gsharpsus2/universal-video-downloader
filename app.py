@@ -6,7 +6,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
@@ -170,7 +170,10 @@ class MainWindow(QMainWindow):
         self.table.setHorizontalHeaderLabels(["", "№", "Название", "Статус", "Прогресс"])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        # Explorer-like selection: Shift for a range, Ctrl for single rows, whole rows at a time.
+        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.viewport().installEventFilter(self)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(0, 36)
@@ -419,6 +422,32 @@ class MainWindow(QMainWindow):
         self.table.setVisible(True)
         self.list_bar.setVisible(True)
         self._recount_selection()
+
+    def eventFilter(self, obj, event):  # type: ignore[no-untyped-def]
+        """A plain click on the checkbox column toggles the check, not the selection."""
+        if (obj is self.table.viewport() and event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton
+                and not event.modifiers() & (Qt.KeyboardModifier.ShiftModifier
+                                             | Qt.KeyboardModifier.ControlModifier)):
+            index = self.table.indexAt(event.position().toPoint())
+            if index.isValid() and index.column() == 0 and self._listing is not None:
+                self._toggle_checkbox(index.row())
+                return True
+        return super().eventFilter(obj, event)
+
+    def _toggle_checkbox(self, row: int) -> None:
+        """Explorer-like: a checkbox on a selected row changes every selected row, otherwise just this one."""
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        selected = {index.row() for index in self.table.selectionModel().selectedIndexes()}
+        new_state = (Qt.CheckState.Unchecked if item.checkState() == Qt.CheckState.Checked
+                     else Qt.CheckState.Checked)
+        targets = selected if row in selected and len(selected) > 1 else {row}
+        for target in targets:
+            cell = self.table.item(target, 0)
+            if cell is not None:
+                cell.setCheckState(new_state)
 
     def _set_all_checked(self, value: bool) -> None:
         state = Qt.CheckState.Checked if value else Qt.CheckState.Unchecked
