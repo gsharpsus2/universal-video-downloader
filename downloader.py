@@ -4,6 +4,7 @@ Nothing here imports Qt, so the same code runs in worker threads and in headless
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import threading
@@ -461,15 +462,26 @@ def _remove_stream_parts(folder: Path, video_id: str) -> None:
             path.unlink(missing_ok=True)
 
 
-def _saved_files(folder: Path, video_id: str) -> list[Path]:
-    """Finished files of one video: `[id].ext`, without stream parts, partial files or the native audio copy."""
-    if not video_id or not folder.is_dir():
+def scan_files(root: Path) -> list[Path]:
+    """Every file under the download folder, subfolders included. Read once per download."""
+    files: list[Path] = []
+    for dirpath, _dirs, names in os.walk(root):
+        files.extend(Path(dirpath) / name for name in names)
+    return files
+
+
+def _saved_files(known: Sequence[Path], video_id: str) -> list[Path]:
+    """Finished files of one video anywhere in the download folder: `[id].ext`.
+
+    Stream parts, partial files and the native audio copy do not count.
+    """
+    if not video_id:
         return []
     marker = f"[{video_id}]."
     stream_marker = f"[{video_id}].f"        # separate streams, e.g. `[id].f396.mp4`
     audio_marker = f"[{video_id}].audio"     # audio copies: `.audio.<ext>` and the `.audio-src` temporary
-    return [path for path in folder.iterdir()
-            if path.is_file() and marker in path.name and stream_marker not in path.name
+    return [path for path in known
+            if marker in path.name and stream_marker not in path.name
             and audio_marker not in path.name and not path.name.endswith(_PARTIAL_EXT)]
 
 
@@ -487,14 +499,14 @@ def _rename_converted(folder: Path, video_id: str, ext: str) -> None:
             path.replace(path.with_name(path.name.replace(".audio-src.", ".audio.")))
 
 
-def _audio_copy_saved(folder: Path, video_id: str, ext: str) -> bool:
-    """The separate audio file `title [id].audio.<ext>` is in the folder (not a partial one)."""
-    if not video_id or not folder.is_dir():
+def _audio_copy_saved(known: Sequence[Path], video_id: str, ext: str) -> bool:
+    """The separate audio file `title [id].audio.<ext>` is somewhere in the download folder (not a partial one)."""
+    if not video_id:
         return False
     marker = f"[{video_id}].audio."
-    return any(path.is_file() and marker in path.name and path.suffix.lower() == f".{ext}"
+    return any(marker in path.name and path.suffix.lower() == f".{ext}"
                and not path.name.endswith(_PARTIAL_EXT)
-               for path in folder.iterdir())
+               for path in known)
 
 
 # --- Downloading --------------------------------------------------------------
@@ -552,7 +564,7 @@ def _run_pass(options: dict, url: str, cancel: threading.Event,
 
 def _download_audio_only(entry: Entry, *, folder: Path, numbered: bool, opts: DownloadOptions,
                          cancel: threading.Event, emit: Callable[..., None],
-                         headers: dict[str, str] | None) -> _Outcome:
+                         headers: dict[str, str] | None, known: Sequence[Path]) -> _Outcome:
     """Only the audio of a video, saved as one file: `Title [id].audio.<ext>`."""
     choice = opts.extra_audio
     if choice in NATIVE_AUDIO:
@@ -568,7 +580,7 @@ def _download_audio_only(entry: Entry, *, folder: Path, numbered: bool, opts: Do
         message = "не выбран формат аудио"
         emit("failed", 0.0, message)
         return _Outcome("failed", error=f"{entry.number}. {entry.title}: {message}")
-    if _audio_copy_saved(folder, entry.video_id, ext):
+    if _audio_copy_saved(known, entry.video_id, ext):
         emit("skipped", 100.0, "уже скачано")
         return _Outcome("skipped", title=entry.title)
 
@@ -597,7 +609,7 @@ def _download_audio_only(entry: Entry, *, folder: Path, numbered: bool, opts: Do
 
 
 def _download_one(entry: Entry, *, folder: Path, numbered: bool, opts: DownloadOptions,
-                  cancel: threading.Event, on_update: UpdateCallback,
+                  cancel: threading.Event, on_update: UpdateCallback, known: Sequence[Path],
                   headers: dict[str, str] | None = None,
                   audio_format_id: str | None = None) -> _Outcome:
     def emit(state: str, percent: float = 0.0, text: str = "") -> None:
@@ -608,14 +620,14 @@ def _download_one(entry: Entry, *, folder: Path, numbered: bool, opts: DownloadO
         return _Outcome("cancelled")
     if opts.audio_only:
         return _download_audio_only(entry, folder=folder, numbered=numbered, opts=opts,
-                                    cancel=cancel, emit=emit, headers=headers)
+                                    cancel=cancel, emit=emit, headers=headers, known=known)
 
-    saved = _saved_files(folder, entry.video_id)
+    saved = _saved_files(known, entry.video_id)
     has_video = any(path.suffix.lower() in _VIDEO_EXT for path in saved)
     native = NATIVE_AUDIO.get(opts.extra_audio or "")
     if native:
         native_ext, native_selector = native
-        has_audio = _audio_copy_saved(folder, entry.video_id, native_ext)
+        has_audio = _audio_copy_saved(known, entry.video_id, native_ext)
     elif opts.extra_audio:
         has_audio = any(path.suffix.lower() == f".{opts.extra_audio}" for path in saved)
     else:
@@ -674,7 +686,7 @@ def _download_one(entry: Entry, *, folder: Path, numbered: bool, opts: DownloadO
 
 
 def _run_queue(queue: DownloadQueue, *, folder: Path, numbered: bool, opts: DownloadOptions,
-               cancel: threading.Event, on_update: UpdateCallback,
+               cancel: threading.Event, on_update: UpdateCallback, known: Sequence[Path],
                headers: dict[str, str] | None = None,
                audio_format_id: str | None = None) -> list[_Outcome]:
     """Download the queue one video after another. The queue may be reordered while this runs.
@@ -685,8 +697,8 @@ def _run_queue(queue: DownloadQueue, *, folder: Path, numbered: bool, opts: Down
     outcomes: list[_Outcome] = []
     while (entry := queue.pop()) is not None:
         outcomes.append(_download_one(entry, folder=folder, numbered=numbered, opts=opts,
-                                      cancel=cancel, on_update=on_update, headers=headers,
-                                      audio_format_id=audio_format_id))
+                                      cancel=cancel, on_update=on_update, known=known,
+                                      headers=headers, audio_format_id=audio_format_id))
     return outcomes
 
 
@@ -705,7 +717,8 @@ def download_video(url: str, opts: DownloadOptions, cancel: threading.Event,
     """One video or one stream, saved straight into opts.folder."""
     entry = Entry(number=1, video_id=youtube_video_id(url) or "", title=url, url=url)
     outcomes = _run_queue(DownloadQueue([entry]), folder=opts.folder, numbered=False, opts=opts,
-                          cancel=cancel, on_update=on_update, headers=opts.http_headers,
+                          cancel=cancel, on_update=on_update, known=scan_files(opts.folder),
+                          headers=opts.http_headers,
                           audio_format_id=opts.audio_format_id)
     title = outcomes[0].title or url
     return _report(title, opts.folder, False, outcomes)
@@ -721,8 +734,9 @@ def download_listing(listing: Listing, queue: DownloadQueue, opts: DownloadOptio
     if not chosen:
         return _report(listing.title, folder, True, [])
     folder.mkdir(parents=True, exist_ok=True)
+    # Videos saved anywhere in the download folder count as done, not only the ones in this list's folder.
     outcomes = _run_queue(queue, folder=folder, numbered=True, opts=opts,
-                          cancel=cancel, on_update=on_update)
+                          cancel=cancel, on_update=on_update, known=scan_files(Path(opts.folder)))
     return _report(listing.title, folder, True, outcomes)
 
 

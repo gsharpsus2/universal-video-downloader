@@ -376,6 +376,34 @@ class DownloadTests(unittest.TestCase):
         self.assertNotIn(".audio", options["outtmpl"])
         self.assertEqual(report.done, 1)
 
+    def test_video_saved_in_the_download_root_is_not_downloaded_again_by_a_list(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        (self.folder / "Title [a].mp4").write_bytes(b"done")
+        report = self.run_listing(modules, self.listing(("a", "First"), ("b", "Second")), {1, 2})
+        self.assertEqual([url for url, _ in calls], ["https://www.youtube.com/watch?v=b"])
+        self.assertEqual(report.skipped, 1)
+
+    def test_video_saved_in_a_list_folder_is_not_downloaded_again_as_a_single_video(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].mp4").write_bytes(b"done")
+        with mock.patch.dict(sys.modules, modules):
+            report = download_video("https://www.youtube.com/watch?v=a",
+                                    DownloadOptions(folder=self.folder), self.cancel, self.record)
+        self.assertEqual(calls, [])
+        self.assertEqual(report.skipped, 1)
+
+    def test_source_audio_saved_in_another_folder_is_not_downloaded_again(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        (self.folder / "Title [a].mp4").write_bytes(b"video")
+        folder = self.folder / "My_ List"
+        folder.mkdir()
+        (folder / "001 - First [a].audio.m4a").write_bytes(b"audio")
+        report = self.run_listing(modules, self.listing(("a", "First")), {1}, extra_audio="source-m4a")
+        self.assertEqual(calls, [])
+        self.assertEqual(report.skipped, 1)
+
     def test_leftover_stream_without_merged_file_is_not_treated_as_done(self):
         modules, calls, _active, _listed = fake_yt_dlp()
         folder = self.folder / "My_ List"

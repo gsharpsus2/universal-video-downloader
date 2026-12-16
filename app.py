@@ -371,10 +371,10 @@ class MainWindow(QMainWindow):
         text = text.strip()
         kind = classify(text) if text else ""
         has_list = bool(youtube_playlist_id(text)) if text else False
-        self.playlist_check.setVisible(kind in {"video", "playlist"} and has_list)
-        if kind == "playlist":
-            self.playlist_check.setChecked(True)
-        elif not (kind == "video" and has_list):
+        # Only a video that sits inside a playlist gets the box. A playlist or channel link is already a list.
+        video_in_list = kind == "video" and has_list
+        self.playlist_check.setVisible(video_in_list)
+        if not video_in_list:
             self.playlist_check.setChecked(False)
         self._reset_listing()
         self._refresh_controls()
