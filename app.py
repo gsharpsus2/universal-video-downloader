@@ -264,7 +264,6 @@ class MainWindow(QMainWindow):
 
         self.audio_only = QCheckBox("Скачать только аудио, без видео")
         self.audio_only.toggled.connect(self._on_audio_only_toggled)
-        root.addWidget(self.audio_only)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -304,8 +303,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.container, 1, 1)
         grid.addWidget(QLabel("Озвучка"), 0, 2)
         grid.addLayout(audio_row, 1, 2)
-        grid.addWidget(self.extra_audio_check, 2, 0)
+        # Row order: quality and container, audio-only switch, extra audio format, extra audio switch.
+        grid.addWidget(self.audio_only, 2, 0, 1, 3)
         grid.addWidget(self.extra_audio, 3, 0)
+        grid.addWidget(self.extra_audio_check, 4, 0)
         grid.setColumnStretch(2, 1)
         root.addLayout(grid)
 
