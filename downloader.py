@@ -281,6 +281,15 @@ def audio_tracks(info: dict) -> list[tuple[str, str]]:
     return sorted(result, key=lambda value: value[0].casefold())
 
 
+def matches_search(title: str, query: str) -> bool:
+    """Search in a video title: ignores case and ё/е, and an empty query matches everything."""
+    def normal(text: str) -> str:
+        return text.casefold().replace("ё", "е")
+
+    needle = normal(query.strip())
+    return not needle or needle in normal(title)
+
+
 def safe_name(value: str, fallback: str = "Список") -> str:
     name = _UNSAFE_NAME_CHARS.sub("_", value).strip(" .")[:120]
     return name or fallback

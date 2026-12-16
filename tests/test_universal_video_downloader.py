@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from downloader import (  # noqa: E402
     DownloadOptions, DownloadQueue, Entry, Listing, audio_tracks, classify, download_listing,
     download_video, format_selector, human_size, is_playlist_only_url, is_web_url,
-    is_youtube_channel, is_youtube_url, list_entries, move_items, move_to_position, safe_name,
+    is_youtube_channel, is_youtube_url, list_entries, matches_search, move_items, move_to_position, safe_name,
     youtube_channel_videos_url, youtube_playlist_id, youtube_video_id,
 )
 
@@ -238,6 +238,24 @@ class RetryTests(unittest.TestCase):
         for message in ("Video unavailable", "Private video. Sign in if you've been granted access",
                         "Requested format is not available", "This video is age-restricted"):
             self.assertFalse(_is_temporary(message), message)
+
+
+class SearchTests(unittest.TestCase):
+    def test_empty_or_blank_query_matches_everything(self):
+        self.assertTrue(matches_search("Anything", ""))
+        self.assertTrue(matches_search("Anything", "   "))
+
+    def test_search_ignores_case_in_latin_and_cyrillic(self):
+        self.assertTrue(matches_search("Python Tutorial", "tutorial"))
+        self.assertTrue(matches_search("Кот Матроскин", "МАТРОСКИН"))
+
+    def test_yo_and_ye_are_the_same_letter(self):
+        self.assertTrue(matches_search("Ёжик в тумане", "ежик"))
+        self.assertTrue(matches_search("ежик", "Ёжик"))
+
+    def test_query_is_a_substring_and_outer_spaces_are_ignored(self):
+        self.assertTrue(matches_search("Part 12: Final", "  12:  "))
+        self.assertFalse(matches_search("Part 12", "13"))
 
 
 class DownloadTests(unittest.TestCase):

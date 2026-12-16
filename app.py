@@ -20,7 +20,7 @@ from capture import CaptureDialog
 from downloader import (
     DownloadOptions, DownloadQueue, DownloadReport, ItemUpdate, Listing, classify,
     download_listing, download_video, is_web_url, list_audio_tracks, list_entries,
-    move_items, move_to_position, youtube_playlist_id,
+    matches_search, move_items, move_to_position, youtube_playlist_id,
 )
 
 STATE_TEXT = {
@@ -195,6 +195,19 @@ class MainWindow(QMainWindow):
         self.playlist_check.toggled.connect(lambda _checked: self._on_url_changed(self.url.text()))
         root.addWidget(self.playlist_check)
 
+        # Search by title: hides the videos that do not match. Shown only together with a list.
+        self.search_bar = QWidget()
+        search_row = QHBoxLayout(self.search_bar)
+        search_row.setContentsMargins(0, 0, 0, 0)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Поиск по названию в списке")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._apply_filter)
+        self.search_count = QLabel()
+        search_row.addWidget(self.search, 1)
+        search_row.addWidget(self.search_count)
+        self.search_bar.setVisible(False)
+        root.addWidget(self.search_bar)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["", "№", "Название", "Статус", "Прогресс"])
         self.table.verticalHeader().setVisible(False)
@@ -375,6 +388,8 @@ class MainWindow(QMainWindow):
         self.table.setRowCount(0)
         self._rows = {}
         self.table.setVisible(False)
+        self.search.clear()  # a new list starts with no search; _apply_filter ignores it while _listing is None
+        self.search_bar.setVisible(False)
         self.list_bar.setVisible(False)
         self._fit_window()
 
@@ -422,7 +437,8 @@ class MainWindow(QMainWindow):
         self.select_all.setEnabled(idle)
         self.select_none.setEnabled(idle)
         for button in (self.move_top, self.move_up, self.move_down):
-            button.setEnabled(self.list_thread is None)
+            # The order cannot change while a search hides some rows.
+            button.setEnabled(self.list_thread is None and not self._searching())
         self.folder.setEnabled(idle)
         self.pick.setEnabled(idle)
         audio_only = self.audio_only.isChecked()
@@ -563,6 +579,8 @@ class MainWindow(QMainWindow):
             self._set_row(number, state, self._percent.get(number, 0.0))
         self.table.setVisible(True)
         self.list_bar.setVisible(True)
+        self.search_bar.setVisible(True)
+        self._apply_filter()  # the rows were rebuilt, so the current search is applied again
         self._recount_selection()
 
     def eventFilter(self, obj, event):  # type: ignore[no-untyped-def]
@@ -608,6 +626,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _drag_move(self, pos) -> None:
+        if self._searching():
+            return  # the order is fixed while a search hides some rows
         if not self._dragging:
             if (pos - self._press_pos).manhattanLength() < QApplication.startDragDistance():
                 return
@@ -683,9 +703,36 @@ class MainWindow(QMainWindow):
             if cell is not None:
                 cell.setCheckState(new_state)
 
+    def _searching(self) -> bool:
+        return bool(self.search.text().strip())
+
+    def _apply_filter(self) -> None:
+        """Hide the videos whose title does not match the search text.
+
+        A hidden video keeps its checkbox, its place and its download, so the whole list is
+        still downloaded. Hidden rows are also dropped from the selection, so moves cannot touch them.
+        """
+        if self._listing is None:
+            return
+        query = self.search.text()
+        titles = {entry.number: entry.title for entry in self._listing.entries}
+        model = self.table.selectionModel()
+        shown = 0
+        for row, number in enumerate(self._order):
+            hidden = not matches_search(titles[number], query)
+            if hidden:
+                model.select(self.table.model().index(row, 0),
+                             QItemSelectionModel.SelectionFlag.Deselect | QItemSelectionModel.SelectionFlag.Rows)
+            self.table.setRowHidden(row, hidden)
+            shown += not hidden
+        self.search_count.setText(f"Показано: {shown} из {len(self._order)}" if self._searching() else "")
+        self._refresh_controls()
+
     def _set_all_checked(self, value: bool) -> None:
         state = Qt.CheckState.Checked if value else Qt.CheckState.Unchecked
         for row in range(self.table.rowCount()):
+            if self.table.isRowHidden(row):
+                continue  # with a search on, "select all" only touches the shown videos
             item = self.table.item(row, 0)
             if item is not None:
                 item.setCheckState(state)
