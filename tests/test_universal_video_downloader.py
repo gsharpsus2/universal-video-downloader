@@ -346,6 +346,18 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(options["postprocessors"], [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "320"}])
 
+    def test_video_only_by_default_saves_no_separate_audio(self):
+        modules, calls, _active, _listed = fake_yt_dlp()
+        with mock.patch.dict(sys.modules, modules):
+            report = download_video("https://www.youtube.com/watch?v=a",
+                                    DownloadOptions(folder=self.folder), self.cancel, self.record)
+        self.assertEqual(len(calls), 1)
+        options = calls[0][1]
+        self.assertNotIn("keepvideo", options)
+        self.assertNotIn("postprocessors", options)
+        self.assertNotIn(".audio", options["outtmpl"])
+        self.assertEqual(report.done, 1)
+
     def test_leftover_stream_without_merged_file_is_not_treated_as_done(self):
         modules, calls, _active, _listed = fake_yt_dlp()
         folder = self.folder / "My_ List"

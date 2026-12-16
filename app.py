@@ -150,6 +150,8 @@ class MainWindow(QMainWindow):
         self.analyzer: AnalyzeWorker | None = None
         self.captured_headers: dict[str, str] = {}
         self.capture_page_url = ""
+        # The extra-audio box's own state, remembered while audio-only mode forces it on.
+        self._extra_audio_before_audio_only = False
         self._ui()
         self._refresh_controls()
         self.adjustSize()
@@ -248,7 +250,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.list_bar)
 
         self.audio_only = QCheckBox("Скачать только аудио, без видео")
-        self.audio_only.toggled.connect(lambda _checked: self._refresh_controls())
+        self.audio_only.toggled.connect(self._on_audio_only_toggled)
         root.addWidget(self.audio_only)
 
         grid = QGridLayout()
@@ -271,6 +273,11 @@ class MainWindow(QMainWindow):
         self.analyze_button.clicked.connect(self.analyze)
         audio_row.addWidget(self.audio, 1)
         audio_row.addWidget(self.analyze_button)
+        # Off by default: only the video is saved. Audio-only mode forces it on.
+        self.extra_audio_check = QCheckBox("Дополнительно скачать аудио")
+        self.extra_audio_check.setToolTip("Рядом с видео сохранить отдельный файл с аудио. "
+                                          "В режиме «только аудио» включена всегда.")
+        self.extra_audio_check.toggled.connect(lambda _checked: self._refresh_controls())
         # The source's own audio comes first; it is saved without re-encoding.
         self.extra_audio = QComboBox()
         self.extra_audio.addItem("Исходный M4A (AAC), как есть", "source-m4a")
@@ -284,7 +291,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.container, 1, 1)
         grid.addWidget(QLabel("Озвучка"), 0, 2)
         grid.addLayout(audio_row, 1, 2)
-        grid.addWidget(QLabel("Дополнительно сохранить аудио"), 2, 0)
+        grid.addWidget(self.extra_audio_check, 2, 0)
         grid.addWidget(self.extra_audio, 3, 0)
         grid.setColumnStretch(2, 1)
         root.addLayout(grid)
@@ -390,6 +397,18 @@ class MainWindow(QMainWindow):
             label += " · нажмите «Показать видео», чтобы выбрать, что качать"
         self.kind_label.setText(label)
 
+    def _on_audio_only_toggled(self, checked: bool) -> None:
+        """Audio-only mode needs an audio file, so the extra-audio box is forced on while it is ticked.
+
+        The box's own state is remembered and restored when audio-only mode is turned off.
+        """
+        if checked:
+            self._extra_audio_before_audio_only = self.extra_audio_check.isChecked()
+            self.extra_audio_check.setChecked(True)
+        else:
+            self.extra_audio_check.setChecked(self._extra_audio_before_audio_only)
+        self._refresh_controls()
+
     def _refresh_controls(self) -> None:
         idle = not self._busy and self.list_thread is None
         text = self.url.text().strip()
@@ -409,7 +428,8 @@ class MainWindow(QMainWindow):
         audio_only = self.audio_only.isChecked()
         self.quality.setEnabled(idle and not audio_only)
         self.container.setEnabled(idle and not audio_only)
-        self.extra_audio.setEnabled(idle)
+        self.extra_audio_check.setEnabled(idle and not audio_only)  # forced on in audio-only mode
+        self.extra_audio.setEnabled(idle and self.extra_audio_check.isChecked())
         self.audio.setEnabled(idle and mode == "single" and not audio_only)
         self.analyze_button.setEnabled(idle and mode in {"single", "web"} and not audio_only)
         self.capture_button.setEnabled(idle)
@@ -421,6 +441,15 @@ class MainWindow(QMainWindow):
     def selected_audio_id(self) -> str | None:
         value = self.audio.currentData()
         return str(value) if value else None
+
+    def selected_extra_audio(self) -> str | None:
+        """The format of the extra audio file, or None when only the video is wanted.
+
+        Audio-only mode always has a format, even if the box was changed in code.
+        """
+        if not (self.audio_only.isChecked() or self.extra_audio_check.isChecked()):
+            return None
+        return self.extra_audio.currentData()
 
     def choose_folder(self) -> None:
         value = QFileDialog.getExistingDirectory(self, "Папка для сохранения", self.folder.text())
@@ -752,7 +781,7 @@ class MainWindow(QMainWindow):
             container=str(self.container.currentData()),
             max_height=self.quality.currentData(),
             audio_format_id=None if mode == "list" or audio_only else self.selected_audio_id(),
-            extra_audio=self.extra_audio.currentData(),
+            extra_audio=self.selected_extra_audio(),
             audio_only=audio_only,
             # Captured stream headers belong to one stream; never send them to a list.
             http_headers={} if mode == "list" else dict(self.captured_headers),
